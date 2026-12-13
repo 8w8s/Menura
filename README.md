@@ -5,6 +5,8 @@ relay server, and a benchmark harness. Stock WISP 2.1 on the wire, plus an
 optional extension set for speed and reliability that only appears when both
 sides negotiated it.
 
+Current version: `0.1.0-alpha` (tag `v0.1.0-alpha`).
+
 ## Layout
 
 Four crates, one shared codec:
