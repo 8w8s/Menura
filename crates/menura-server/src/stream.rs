@@ -3,12 +3,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use menura_core::{CloseReason, Priority, StreamId};
+use menura_core::{CloseReason, Policy, Priority, StreamId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 
+use crate::metrics::Stats;
 use crate::session::SessionShared;
 
 /// Bytes kept per stream so a resumed client can be caught up from its offset.
@@ -16,6 +17,12 @@ const REPLAY_CAP: usize = 256 * 1024;
 /// How many upstream bytes may go unacknowledged. The client keeps everything
 /// after the last ack so a reconnect can resend exactly the missing tail.
 const ACK_EVERY: u64 = 64 * 1024;
+/// One read from the upstream socket. 64 KiB matches the size the kernel is
+/// happy to hand over and cuts the syscall and packet count of a bulk transfer
+/// by four against the old 16 KiB.
+const READ_CHUNK: usize = 64 * 1024;
+/// How many resolved addresses to try before giving up.
+const CONNECT_ATTEMPTS: usize = 4;
 
 #[derive(Debug)]
 pub enum StreamCmd {
@@ -49,6 +56,7 @@ pub struct StreamSpec {
     pub port: u16,
     pub window: u32,
     pub flow: bool,
+    pub egress: Policy,
 }
 
 /// Byte range to re-emit for a client that resumes at `offset`.
@@ -63,6 +71,65 @@ fn replay_window(offset: u64, sent: u64, buffered: usize) -> Option<(usize, usiz
     }
     let skip = (offset - start) as usize;
     Some((skip, buffered - skip))
+}
+
+/// The replay buffer: the last `REPLAY_CAP` bytes of the upstream stream, kept
+/// in a ring so appending a chunk is two slice copies instead of one push per
+/// byte. A per-byte deque was the single largest cost in the relay's read path.
+struct Replay {
+    buffer: Box<[u8]>,
+    head: usize,
+    len: usize,
+}
+
+impl Replay {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buffer: vec![0u8; capacity.max(1)].into_boxed_slice(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let capacity = self.buffer.len();
+        if bytes.is_empty() || capacity == 0 {
+            return;
+        }
+        let take = bytes.len().min(capacity);
+        let source = &bytes[bytes.len() - take..];
+        let tail = (self.head + self.len) % capacity;
+        let first = (capacity - tail).min(take);
+        self.buffer[tail..tail + first].copy_from_slice(&source[..first]);
+        if first < take {
+            self.buffer[..take - first].copy_from_slice(&source[first..]);
+        }
+        self.len += take;
+        if self.len > capacity {
+            let over = self.len - capacity;
+            self.head = (self.head + over) % capacity;
+            self.len = capacity;
+        }
+    }
+
+    /// Everything buffered from `skip` bytes ago to the end, in order.
+    fn copy_from_offset(&self, skip: usize) -> Vec<u8> {
+        let capacity = self.buffer.len();
+        let skip = skip.min(self.len);
+        let length = self.len - skip;
+        let start = (self.head + skip) % capacity;
+        let first = (capacity - start).min(length);
+        let mut out = Vec::with_capacity(length);
+        out.extend_from_slice(&self.buffer[start..start + first]);
+        if first < length {
+            out.extend_from_slice(&self.buffer[..length - first]);
+        }
+        out
+    }
 }
 
 /// Starts the upstream task. The caller inserts the matching [`StreamHandle`]
@@ -97,6 +164,40 @@ fn connect_reason(error: &std::io::Error) -> CloseReason {
     }
 }
 
+/// Resolves the target, applies the egress policy to the *resolved* addresses,
+/// and connects to the first one that answers.
+///
+/// The policy check has to happen after resolution: a hostname that points at
+/// 127.0.0.1 or at 169.254.169.254 has to be refused the same way a literal one
+/// is, and a name with several addresses must not sneak past because only the
+/// first one was inspected.
+async fn connect_upstream(spec: &StreamSpec, stats: &Stats) -> Result<TcpStream, CloseReason> {
+    let Ok(resolved) = tokio::net::lookup_host((spec.host.as_str(), spec.port)).await else {
+        return Err(CloseReason::Unreachable);
+    };
+    let resolved: Vec<_> = resolved.collect();
+    if resolved.is_empty() {
+        return Err(CloseReason::Unreachable);
+    }
+    let allowed: Vec<_> = resolved
+        .into_iter()
+        .filter(|address| spec.egress.permits(address.ip()))
+        .collect();
+    if allowed.is_empty() {
+        Stats::add(&stats.blocked, 1);
+        return Err(CloseReason::Blocked);
+    }
+    let mut reason = CloseReason::Unreachable;
+    for address in allowed.into_iter().take(CONNECT_ATTEMPTS) {
+        match timeout(Duration::from_secs(15), TcpStream::connect(address)).await {
+            Ok(Ok(socket)) => return Ok(socket),
+            Ok(Err(error)) => reason = connect_reason(&error),
+            Err(_) => reason = CloseReason::ConnectTimeout,
+        }
+    }
+    Err(reason)
+}
+
 async fn run(
     session: Arc<SessionShared>,
     spec: StreamSpec,
@@ -104,23 +205,11 @@ async fn run(
     offsets: Arc<Mutex<Offsets>>,
     epoch: u64,
 ) -> std::io::Result<()> {
-    let socket = match timeout(
-        Duration::from_secs(15),
-        TcpStream::connect((spec.host.as_str(), spec.port)),
-    )
-    .await
-    {
-        Ok(Ok(socket)) => socket,
-        Ok(Err(error)) => {
-            session
-                .on_stream_closed(epoch, spec.id, connect_reason(&error))
-                .await;
-            return Ok(());
-        }
-        Err(_) => {
-            session
-                .on_stream_closed(epoch, spec.id, CloseReason::ConnectTimeout)
-                .await;
+    let stats = session.stats().clone();
+    let socket = match connect_upstream(&spec, &stats).await {
+        Ok(socket) => socket,
+        Err(reason) => {
+            session.on_stream_closed(epoch, spec.id, reason).await;
             return Ok(());
         }
     };
@@ -131,8 +220,8 @@ async fn run(
         .await;
 
     let mut credit = if spec.flow { spec.window } else { u32::MAX };
-    let mut replay: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut replay = Replay::new(REPLAY_CAP);
+    let mut buffer = vec![0u8; READ_CHUNK];
     let mut closed = false;
     let mut reason = CloseReason::Voluntary;
     let mut last_ack: u64 = 0;
@@ -148,6 +237,7 @@ async fn run(
                         reason = CloseReason::NetworkError;
                         closed = true;
                     } else {
+                        Stats::add(&stats.bytes_up, data.len() as u64);
                         let applied = {
                             let mut offsets = offsets.lock().await;
                             offsets.send += data.len() as u64;
@@ -173,7 +263,8 @@ async fn run(
                     match replay_window(offset, sent, replay.len()) {
                         Some((skip, len)) => {
                             if len > 0 {
-                                let bytes: Vec<u8> = replay.iter().skip(skip).copied().collect();
+                                let bytes = replay.copy_from_offset(skip);
+                                Stats::add(&stats.bytes_down, bytes.len() as u64);
                                 session.emit_data(spec.id, bytes).await;
                             }
                         }
@@ -193,10 +284,8 @@ async fn run(
                     let chunk = buffer[..read].to_vec();
                     offsets.lock().await.recv += read as u64;
                     credit = credit.saturating_sub(read as u32);
-                    replay.extend(chunk.iter().copied());
-                    while replay.len() > REPLAY_CAP {
-                        replay.pop_front();
-                    }
+                    replay.push(&chunk);
+                    Stats::add(&stats.bytes_down, read as u64);
                     session.emit_data(spec.id, chunk).await;
                 }
                 Err(_) => {
@@ -212,7 +301,7 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_credit, replay_window};
+    use super::{add_credit, replay_window, Replay};
 
     #[test]
     fn credit_cannot_grow_past_the_window() {
@@ -236,5 +325,41 @@ mod tests {
     #[test]
     fn replay_window_rejects_offsets_ahead_of_the_send_position() {
         assert_eq!(replay_window(101, 100, 40), None);
+    }
+
+    #[test]
+    fn the_ring_keeps_the_tail_in_order() {
+        let mut replay = Replay::new(8);
+        replay.push(b"abcd");
+        replay.push(b"efgh");
+        assert_eq!(replay.len(), 8);
+        assert_eq!(replay.copy_from_offset(0), b"abcdefgh".to_vec());
+        assert_eq!(replay.copy_from_offset(6), b"gh".to_vec());
+        replay.push(b"ij");
+        assert_eq!(replay.len(), 8);
+        assert_eq!(replay.copy_from_offset(0), b"cdefghij".to_vec());
+        assert_eq!(replay.copy_from_offset(8), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn the_ring_survives_a_chunk_larger_than_itself() {
+        let mut replay = Replay::new(4);
+        replay.push(b"0123456789");
+        assert_eq!(replay.len(), 4);
+        assert_eq!(replay.copy_from_offset(0), b"6789".to_vec());
+        replay.push(b"ab");
+        assert_eq!(replay.copy_from_offset(0), b"89ab".to_vec());
+    }
+
+    #[test]
+    fn a_wrapped_ring_returns_a_contiguous_copy() {
+        let mut replay = Replay::new(6);
+        replay.push(b"aaa");
+        replay.push(b"bbb");
+        replay.push(b"ccc");
+        // Buffer now holds the last six bytes, split across the wrap point.
+        assert_eq!(replay.copy_from_offset(0), b"bbbccc".to_vec());
+        assert_eq!(replay.copy_from_offset(3), b"ccc".to_vec());
+        assert_eq!(replay.copy_from_offset(1), b"bbccc".to_vec());
     }
 }
