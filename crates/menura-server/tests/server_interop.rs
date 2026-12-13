@@ -773,3 +773,79 @@ async fn malformed_batch_closes_with_client_error() {
         .expect("close packet");
     assert_eq!(close, CloseReason::ClientError);
 }
+
+#[tokio::test]
+async fn a_reused_stream_id_keeps_the_new_stream() {
+    let echo = echo_server().await;
+    let port = menura_server(Some("secret")).await;
+    let mut ws = stock_session(port, StreamId(3)).await;
+
+    send(
+        &mut ws,
+        Packet::Connect {
+            stream: StreamId(3),
+            kind: StreamType::Tcp,
+            port: echo,
+            hostname: "127.0.0.1",
+        },
+    )
+    .await;
+    let _ = next_frame(&mut ws).await;
+    send(
+        &mut ws,
+        Packet::Data {
+            stream: StreamId(3),
+            payload: b"one",
+        },
+    )
+    .await;
+    assert_eq!(stock_data(&next_frame(&mut ws).await), b"one".to_vec());
+
+    // The same id again on the same session. The task of the old stream must not
+    // tear the new one down when its socket finally closes.
+    send(
+        &mut ws,
+        Packet::Connect {
+            stream: StreamId(3),
+            kind: StreamType::Tcp,
+            port: echo,
+            hostname: "127.0.0.1",
+        },
+    )
+    .await;
+    let reopened = next_frame(&mut ws).await;
+    assert!(
+        matches!(decode(&reopened), Ok(Packet::Continue { stream, .. }) if stream == StreamId(3)),
+        "the reused id has to be opened again"
+    );
+
+    send(
+        &mut ws,
+        Packet::Data {
+            stream: StreamId(3),
+            payload: b"two",
+        },
+    )
+    .await;
+    let mut echoed = None;
+    let mut closed = None;
+    for _ in 0..4 {
+        let frame = next_frame(&mut ws).await;
+        match decode(&frame) {
+            Ok(Packet::Data { payload, .. }) => {
+                echoed = Some(payload.to_vec());
+                break;
+            }
+            Ok(Packet::Close { reason, .. }) => {
+                closed = Some(reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        closed, None,
+        "the reused id must not be closed by the old task"
+    );
+    assert_eq!(echoed.expect("echo on the reused id"), b"two".to_vec());
+}
