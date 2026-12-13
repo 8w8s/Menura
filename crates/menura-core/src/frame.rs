@@ -7,6 +7,7 @@ pub const TYPE_RESUME: u8 = 0x07;
 pub const TYPE_PING: u8 = 0x08;
 pub const TYPE_PONG: u8 = 0x09;
 pub const TYPE_PRIORITY: u8 = 0x0a;
+pub const TYPE_RESUME_ACK: u8 = 0x0b;
 
 const HEADER_LEN: usize = 5;
 const RESUME_ENTRY_LEN: usize = 20;
@@ -50,11 +51,31 @@ pub struct ResumeEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtPacket {
-    WindowUpdate { stream: StreamId, credit: u32 },
-    Resume { entries: Vec<ResumeEntry> },
-    Ping { nonce: u64 },
-    Pong { nonce: u64 },
-    Priority { stream: StreamId, class: Priority },
+    WindowUpdate {
+        stream: StreamId,
+        credit: u32,
+    },
+    Resume {
+        entries: Vec<ResumeEntry>,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
+    /// Cumulative acknowledgement of the bytes the relay wrote upstream.
+    ///
+    /// The client keeps what it wrote until this arrives, so a reconnect can
+    /// resend exactly the tail the relay never applied.
+    Ack {
+        stream: StreamId,
+        applied: u64,
+    },
+    Priority {
+        stream: StreamId,
+        class: Priority,
+    },
 }
 
 impl ExtPacket {
@@ -64,6 +85,7 @@ impl ExtPacket {
             Self::Resume { .. } => (TYPE_RESUME, StreamId::HANDSHAKE),
             Self::Ping { .. } => (TYPE_PING, StreamId::HANDSHAKE),
             Self::Pong { .. } => (TYPE_PONG, StreamId::HANDSHAKE),
+            Self::Ack { stream, .. } => (TYPE_RESUME_ACK, *stream),
             Self::Priority { stream, .. } => (TYPE_PRIORITY, *stream),
         };
         let mut out = Vec::with_capacity(HEADER_LEN + RESUME_ENTRY_LEN);
@@ -81,6 +103,7 @@ impl ExtPacket {
             Self::Ping { nonce } | Self::Pong { nonce } => {
                 out.extend_from_slice(&nonce.to_le_bytes());
             }
+            Self::Ack { applied, .. } => out.extend_from_slice(&applied.to_le_bytes()),
             Self::Priority { class, .. } => out.push(class.to_u8()),
         }
         out
@@ -124,6 +147,13 @@ pub fn decode(buf: &[u8]) -> Result<ExtPacket, CodecError> {
                 ExtPacket::Pong { nonce: value }
             }
         }
+        TYPE_RESUME_ACK => {
+            let applied = body.get(..8).ok_or(CodecError::Truncated)?;
+            ExtPacket::Ack {
+                stream,
+                applied: u64::from_le_bytes(applied.try_into().expect("8 bytes")),
+            }
+        }
         TYPE_PRIORITY => ExtPacket::Priority {
             stream,
             class: Priority::from_u8(*body.first().ok_or(CodecError::Truncated)?),
@@ -154,4 +184,32 @@ pub fn decode_batch(mut buf: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
         buf = &rest[len..];
     }
     Ok(packets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, ExtPacket, HEADER_LEN};
+    use crate::codec::StreamId;
+
+    #[test]
+    fn ack_round_trips() {
+        let packet = ExtPacket::Ack {
+            stream: StreamId(7),
+            applied: 123_456,
+        };
+        let bytes = packet.encode();
+        assert_eq!(bytes.len(), HEADER_LEN + 8);
+        assert_eq!(decode(&bytes), Ok(packet));
+    }
+
+    #[test]
+    fn ack_needs_all_eight_bytes() {
+        let mut bytes = ExtPacket::Ack {
+            stream: StreamId(1),
+            applied: 9,
+        }
+        .encode();
+        bytes.pop();
+        assert!(decode(&bytes).is_err());
+    }
 }
