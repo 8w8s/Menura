@@ -4,14 +4,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use menura_core::{
     decode, decode_batch, decode_ext_packet, decode_extensions, encode_batch, negotiate,
-    parse_password_metadata, server_extensions, CloseReason, ExtPacket, MenuraExt,
-    MenuraExtensions, Packet, ServerInfo, StreamId, StreamType, EXT_PASSWORD, VERSION_MAJOR,
-    VERSION_MINOR,
+    parse_key_auth_metadata, parse_password_metadata, server_extensions, CloseReason, ExtPacket,
+    MenuraExt, MenuraExtensions, Packet, ServerInfo, StreamId, StreamType, ALG_ED25519, EXT_KEY,
+    EXT_PASSWORD, VERSION_MAJOR, VERSION_MINOR,
 };
+use rand::RngCore;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -251,6 +253,21 @@ fn token_from(extensions: &[u8]) -> Option<[u8; RESUME_TOKEN_LEN]> {
     Some(token)
 }
 
+async fn protocol_error(session: &Option<Arc<SessionShared>>, reason: CloseReason) {
+    if let Some(shared) = session {
+        shared
+            .enqueue_system(
+                Packet::Close {
+                    stream: StreamId::HANDSHAKE,
+                    reason,
+                }
+                .encode(),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn reject(sink: &mut Option<Sink>, reason: CloseReason) -> Result<(), Error> {
     if let Some(sink) = sink.as_mut() {
         let packet = Packet::Close {
@@ -269,6 +286,7 @@ pub async fn serve(
     config: Config,
     registry: Arc<Registry>,
 ) -> Result<(), Error> {
+    let _ = socket.set_nodelay(true);
     let offered = Arc::new(std::sync::Mutex::new(String::new()));
     let capture = offered.clone();
     let menura_enabled = config.menura;
@@ -296,6 +314,12 @@ pub async fn serve(
     let (sink, mut source): (Sink, Source) = ws.split();
     let mut sink = Some(sink);
 
+    let challenge = config.client_key.map(|_| {
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        bytes
+    });
+
     if !v1 {
         let extensions = server_extensions(
             if menura {
@@ -306,6 +330,7 @@ pub async fn serve(
             false,
             Some(&config.motd),
             config.password.is_some(),
+            challenge.as_ref().map(|bytes| &bytes[..]),
         );
         let info = Packet::Info {
             major: VERSION_MAJOR,
@@ -329,10 +354,17 @@ pub async fn serve(
             continue;
         };
         let frames: Vec<&[u8]> = if batch {
-            decode_batch(&bytes)?
+            match decode_batch(&bytes) {
+                Ok(frames) => frames,
+                Err(_) => {
+                    protocol_error(&session, CloseReason::ClientError).await;
+                    break;
+                }
+            }
         } else {
             vec![&bytes[..]]
         };
+        let mut protocol_broken = false;
         for frame in frames {
             match decode(frame) {
                 Ok(Packet::Info {
@@ -353,6 +385,34 @@ pub async fn serve(
                         let secret_ok = constant_time_eq(password.as_bytes(), expected.as_bytes());
                         if !(user_ok && secret_ok) {
                             reject(&mut sink, CloseReason::AuthBadCredentials).await?;
+                            return Ok(());
+                        }
+                    }
+                    if let Some(expected) = &config.client_key {
+                        let entries = decode_extensions(extensions)?;
+                        let Some(entry) = entries.iter().find(|entry| entry.id == EXT_KEY) else {
+                            reject(&mut sink, CloseReason::AuthRequired).await?;
+                            return Ok(());
+                        };
+                        let verified = parse_key_auth_metadata(entry.metadata).is_some_and(
+                            |(_user, algorithm, public_key, signature)| {
+                                let Some(challenge) = challenge.as_ref() else {
+                                    return false;
+                                };
+                                if algorithm != ALG_ED25519 || public_key != *expected {
+                                    return false;
+                                }
+                                let Ok(key) = VerifyingKey::from_bytes(&public_key) else {
+                                    return false;
+                                };
+                                let Ok(signature) = Signature::from_slice(signature) else {
+                                    return false;
+                                };
+                                key.verify_strict(challenge, &signature).is_ok()
+                            },
+                        );
+                        if !verified {
+                            reject(&mut sink, CloseReason::AuthBadSignature).await?;
                             return Ok(());
                         }
                     }
@@ -481,7 +541,8 @@ pub async fn serve(
                 Ok(Packet::Continue { .. }) => {}
                 Err(_) => {
                     let Ok(packet) = decode_ext_packet(frame) else {
-                        continue;
+                        protocol_broken = true;
+                        break;
                     };
                     let Some(shared) = session.clone() else {
                         continue;
@@ -514,6 +575,12 @@ pub async fn serve(
                                     let _ = handle.cmd.try_send(StreamCmd::Close);
                                 }
                             }
+                            for entry in &entries {
+                                if let Some(handle) = state.streams.get(&entry.stream.0) {
+                                    let _ =
+                                        handle.cmd.try_send(StreamCmd::Replay(entry.recv_offset));
+                                }
+                            }
                             let missing: Vec<StreamId> = entries
                                 .iter()
                                 .map(|entry| entry.stream)
@@ -541,6 +608,10 @@ pub async fn serve(
                     }
                 }
             }
+        }
+        if protocol_broken {
+            protocol_error(&session, CloseReason::ClientError).await;
+            break;
         }
     }
 

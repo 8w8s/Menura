@@ -401,3 +401,242 @@ async fn resume_reattaches_after_websocket_drop() {
     }
     assert_eq!(echoed.expect("echo after resume"), b"after".to_vec());
 }
+
+fn keypair(seed: u8) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+}
+
+async fn key_server(public_key: [u8; 32]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let mut config = Config::test_default();
+    config.password = None;
+    config.client_key = Some(public_key);
+    tokio::spawn(menura_server::run(listener, config));
+    port
+}
+
+async fn challenge_from(ws: &mut Client) -> Vec<u8> {
+    let info = next_frame(ws).await;
+    let Packet::Info {
+        major,
+        minor,
+        extensions,
+    } = decode(&info).expect("info")
+    else {
+        panic!("expected info");
+    };
+    let parsed = ServerInfo::parse(major, minor, extensions).expect("parse");
+    parsed.key.expect("key challenge").challenge.to_vec()
+}
+
+async fn send_key_info(ws: &mut Client, key: &ed25519_dalek::SigningKey, challenge: &[u8]) {
+    use ed25519_dalek::Signer;
+    let public = key.verifying_key().to_bytes();
+    let signature = key.sign(challenge).to_bytes();
+    let blob =
+        menura_core::key_auth_metadata("menura", menura_core::ALG_ED25519, &public, &signature);
+    let mut extensions = client_extensions(MenuraExtensions::none(), false, None);
+    let mut entry = Vec::new();
+    menura_core::encode_extensions(
+        &[menura_core::Extension {
+            id: menura_core::EXT_KEY,
+            metadata: &blob,
+        }],
+        &mut entry,
+    );
+    extensions.extend_from_slice(&entry);
+    send(
+        ws,
+        Packet::Info {
+            major: 2,
+            minor: 1,
+            extensions: &extensions,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn key_auth_accepts_a_valid_signature() {
+    let key = keypair(42);
+    let port = key_server(key.verifying_key().to_bytes()).await;
+    let mut ws = connect(port, "wisp").await;
+    let challenge = challenge_from(&mut ws).await;
+    assert_eq!(challenge.len(), 32);
+    send_key_info(&mut ws, &key, &challenge).await;
+    assert_eq!(
+        decode(&next_frame(&mut ws).await).expect("continue"),
+        Packet::Continue {
+            stream: StreamId::HANDSHAKE,
+            buffer_remaining: 64
+        }
+    );
+}
+
+#[tokio::test]
+async fn key_auth_rejects_a_foreign_key() {
+    let key = keypair(42);
+    let port = key_server(key.verifying_key().to_bytes()).await;
+    let mut ws = connect(port, "wisp").await;
+    let challenge = challenge_from(&mut ws).await;
+    send_key_info(&mut ws, &keypair(7), &challenge).await;
+    assert_eq!(
+        decode(&next_frame(&mut ws).await).expect("close"),
+        Packet::Close {
+            stream: StreamId::HANDSHAKE,
+            reason: CloseReason::AuthBadSignature
+        }
+    );
+}
+
+#[tokio::test]
+async fn key_auth_rejects_missing_signature() {
+    let key = keypair(42);
+    let port = key_server(key.verifying_key().to_bytes()).await;
+    let mut ws = connect(port, "wisp").await;
+    let _ = challenge_from(&mut ws).await;
+    send_info(&mut ws, MenuraExtensions::none(), None).await;
+    assert_eq!(
+        decode(&next_frame(&mut ws).await).expect("close"),
+        Packet::Close {
+            stream: StreamId::HANDSHAKE,
+            reason: CloseReason::AuthRequired
+        }
+    );
+}
+
+fn collect_data(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        let Ok(packets) = decode_batch(frame) else {
+            continue;
+        };
+        for packet in packets {
+            if let Ok(Packet::Data { payload, .. }) = decode(packet) {
+                out.extend_from_slice(payload);
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn resume_replays_unacked_bytes_from_the_client_offset() {
+    let echo = echo_server().await;
+    let port = menura_server(Some("secret")).await;
+    let token = [11u8; 16];
+    let mut extensions = client_extensions(MenuraExtensions::all(), false, Some(&token));
+    let blob = password_metadata("menura", "secret");
+    let mut entry = Vec::new();
+    menura_core::encode_extensions(
+        &[menura_core::Extension {
+            id: menura_core::EXT_PASSWORD,
+            metadata: &blob,
+        }],
+        &mut entry,
+    );
+    extensions.extend_from_slice(&entry);
+
+    let mut ws = connect(port, "wisp,wisp+menura").await;
+    let _ = next_frame(&mut ws).await;
+    send(
+        &mut ws,
+        Packet::Info {
+            major: 2,
+            minor: 1,
+            extensions: &extensions,
+        },
+    )
+    .await;
+    let _ = next_frame(&mut ws).await;
+
+    let connect_packet = Packet::Connect {
+        stream: StreamId(5),
+        kind: StreamType::Tcp,
+        port: echo,
+        hostname: "127.0.0.1",
+    }
+    .encode();
+    ws.send(Message::Binary(menura_core::encode_batch(&[
+        connect_packet,
+    ])))
+    .await
+    .expect("connect");
+    let _ = next_frame(&mut ws).await;
+
+    let data = Packet::Data {
+        stream: StreamId(5),
+        payload: b"abcdef",
+    }
+    .encode();
+    ws.send(Message::Binary(menura_core::encode_batch(&[data])))
+        .await
+        .expect("data");
+    let echoed = collect_data(&[next_frame(&mut ws).await]);
+    assert_eq!(echoed, b"abcdef".to_vec());
+
+    drop(ws);
+
+    let mut ws = connect(port, "wisp,wisp+menura").await;
+    let _ = next_frame(&mut ws).await;
+    send(
+        &mut ws,
+        Packet::Info {
+            major: 2,
+            minor: 1,
+            extensions: &extensions,
+        },
+    )
+    .await;
+    let _ = next_frame(&mut ws).await;
+
+    let resume = ExtPacket::Resume {
+        entries: vec![menura_core::ResumeEntry {
+            stream: StreamId(5),
+            recv_offset: 2,
+            send_offset: 6,
+        }],
+    }
+    .encode();
+    ws.send(Message::Binary(menura_core::encode_batch(&[resume])))
+        .await
+        .expect("resume");
+
+    let mut replayed = Vec::new();
+    for _ in 0..4 {
+        if replayed.len() >= 4 {
+            break;
+        }
+        let frame = next_frame(&mut ws).await;
+        replayed.extend(collect_data(&[frame]));
+    }
+    assert_eq!(
+        replayed,
+        b"cdef".to_vec(),
+        "resume replays from the client offset, not from zero"
+    );
+}
+
+#[tokio::test]
+async fn malformed_batch_closes_with_client_error() {
+    let port = menura_server(Some("secret")).await;
+    let mut ws = connect(port, "wisp,wisp+menura").await;
+    let _ = next_frame(&mut ws).await;
+    send_info(&mut ws, MenuraExtensions::all(), Some(("menura", "secret"))).await;
+    let _ = next_frame(&mut ws).await;
+
+    ws.send(Message::Binary(vec![0, 0, 0, 9, 1]))
+        .await
+        .expect("send garbage");
+    let frame = next_frame(&mut ws).await;
+    let packets = decode_batch(&frame).expect("batched close");
+    let close = packets
+        .iter()
+        .find_map(|packet| match decode(packet) {
+            Ok(Packet::Close { reason, .. }) => Some(reason),
+            _ => None,
+        })
+        .expect("close packet");
+    assert_eq!(close, CloseReason::ClientError);
+}
