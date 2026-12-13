@@ -76,6 +76,7 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
   `menura_connections_total`, `menura_connections_active`,
   `menura_streams_total`, `menura_bytes_from_clients`, `menura_bytes_to_clients`,
   `menura_resumes`, `menura_auth_rejections`, `menura_egress_blocks`,
+  `menura_early_streams` (streams that wrote before CONTINUE),
   `menura_uptime_seconds`.
 - A v1 client on a relay that has any credential configured is refused instead
   of being upgraded to an unauthenticated stream. Before this round the check
@@ -84,6 +85,12 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
 - A connection that has not sent INFO within `MENURA_HANDSHAKE_TIMEOUT_SECS` is
   dropped, and a websocket frame larger than `MENURA_MAX_FRAME_BYTES` is refused
   by the websocket layer before it is buffered.
+- Early data is a NATIVE only privilege. A client that negotiated NATIVE may
+  write on a stream before CONTINUE, so a resource request costs one round trip
+  instead of two. The relay buffers at most 64 KiB per stream that way and
+  anything above that budget closes the stream with 0x49 throttled. A client
+  without NATIVE that writes early is closed with 0x81 client error instead of
+  having bytes queued that the origin never asked for.
 - SIGTERM or ctrl-c stops accepting, tells every session to finish, and waits up
   to five seconds for the active connection count to reach zero. It cannot keep
   an upstream socket alive across a restart: resume covers a lost websocket, not
@@ -106,7 +113,7 @@ callback reads and sends from inside itself, which is what proves the client can
 be called back into while it is delivering an event.
 
 Last result on the build host: both runs 1 MiB in, 1 MiB out, hashes equal, zero
-unexpected close events, all eight Menura extensions in the first run and none in
+unexpected close events, all nine Menura extensions in the first run and none in
 the second, one mid transfer reconnect in the first run.
 
 `tools/jsclient.cjs` is a second, independent client: about 150 lines of plain
@@ -133,8 +140,10 @@ socket are all real; only the page and the service worker are absent.
   `read`, `send`, `stats` or `reconnect` while it runs; events are queued and
   delivered with no internal borrow held.
 - `send(stream, bytes)` returns a bool. `false` means nothing was written (the
-  channel is down, the stream is closed, or the 256 KiB send window is full) and
-  the caller must retry the same bytes later. Bytes that were written are never
+  channel is down, the stream is closed, the 256 KiB send window is full, or the
+  stream has no CONTINUE yet and the relay did not negotiate NATIVE) and the
+  caller must retry the same bytes later. With NATIVE the first write may follow
+  CONNECT immediately, which is the round trip worth saving on a cold page. Bytes that were written are never
   lost: the client keeps the unacknowledged tail and resends it after a
   reconnect.
 - `read(stream)` returns everything buffered for the stream and returns the
@@ -169,6 +178,7 @@ socket are all real; only the page and the service worker are absent.
 | Server, password and key auth, stock interop, resume, replay, upstream acks, stream id reuse | done, 13 integration tests, 6 unit |
 | Channel pool, racing, RTT picking | done and tested in core |
 | Batching, flow credit, priority lanes | done, covered by server tests and the e2e run |
+| NativeTransit (0x48): half close, abort, write before CONTINUE | done, 3 unit and 2 integration tests, 64 KiB early budget |
 | Metering, JSON-lines diag | ids negotiated, no counters shipped |
 | Egress policy, deny by default | done, 9 unit tests, CLOSE 0x48 |
 | Metrics endpoint, Prometheus text | done, counters move with traffic |

@@ -90,6 +90,7 @@ survive a Menura INFO, and how future extensions stay additive.
 | 0x45 | DIAG | both | reserved, no payload defined |
 | 0x46 | BATCH | both | batch envelope accepted |
 | 0x47 | FLOW | both | WINDOW_UPDATE credit accepted |
+| 0x48 | NATIVE | both | NativeTransit: HALF_CLOSE, ABORT, DATA before CONTINUE |
 
 Ids 0x06 to 0x3f stay clear for future stock revisions. Menura owns 0x40 to
 0x4f. Any id outside the table is ignored.
@@ -166,6 +167,24 @@ stream's DATA to the origin. Sent in answer to a RESUME and again every 64 KiB o
 applied bytes, so the client can forget the part of its send window that can no
 longer be lost. A client must ignore an `applied` value larger than what it
 wrote; the count never goes backwards.
+
+### 0x0c HALF_CLOSE
+
+    stream u32
+
+No more request bytes on this stream. Only after NATIVE is negotiated. The relay
+writes nothing more to the origin, shuts down the write half so the origin sees
+EOF, and answers with RESUME_ACK carrying the final applied offset. That answer is
+the delivery evidence a browser engine needs: it proves the request body reached
+the origin without closing the stream and losing the response half.
+
+### 0x0d ABORT
+
+    stream u32, reason u8
+
+Cancel this stream now. Only after NATIVE is negotiated. The relay drops the
+upstream socket and answers CLOSE with the same reason. The WebSocket and every
+other stream stay up, so a page that cancels one image does not lose the rest.
 
 ## 8. Batch envelope
 
@@ -315,3 +334,28 @@ meaning.
 UDP beyond stock WISP, tunnel compression, server side TLS termination,
 multipath upstreams, key rotation, replay buffers larger than 256 KiB, and server
 side deduplication of client bytes across a resume.
+
+## 15. NativeTransit (0x48)
+
+NativeTransit is the browser engine's fast path: a resource that does not need
+rewriting is transported as bytes, one stream per subresource. That makes the
+round trip between CONNECT and CONTINUE the dominant cost, so NATIVE changes one
+rule of stock WISP:
+
+- With NATIVE in the effective set, a client MAY send DATA for a stream it has
+  just opened with CONNECT, before the relay's CONTINUE arrives, up to 64 KiB per
+  stream.
+- The relay MUST hold those bytes in order and write them to the origin once the
+  upstream is open, and MUST still send CONTINUE as usual.
+- Early bytes count as sent for RESUME_ACK, replay and every other rule; they are
+  not a separate credit bucket.
+- If the dial fails, the relay closes the stream with the dial reason and the
+  client must treat the early bytes as never applied.
+- Past 64 KiB before CONTINUE the relay closes the stream with 0x49 throttled and
+  discards the excess.
+- Without NATIVE, DATA before CONTINUE is a protocol violation: the relay closes
+  that stream with 0x81 client error and leaves the connection alone.
+
+The 64 KiB budget is what keeps the extension honest: a client cannot use the
+window before CONTINUE as a licence to queue unbounded bytes for a host that may
+never answer. It is one full request for anything a browser opens.

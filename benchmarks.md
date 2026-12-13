@@ -216,6 +216,38 @@ retransmit timeouts (the p50 object column shows the queueing: 727 ms against
 stock client that paces on its own would separate pacing from batching, and that
 client does not exist yet.
 
+## Early data at 40 ms RTT (NATIVE)
+
+The NATIVE extension is what lets a client hand its request to the relay together
+with the CONNECT instead of waiting for CONTINUE. The bench runs the same gallery
+twice to price that: normally, with the request pipelined behind the CONNECT, and
+with `MENURA_SERIAL=1`, which holds the request until CONTINUE the way a stock WISP
+client has to. Both shapes start the per object clock at the CONNECT write, so the
+columns compare like with like.
+
+`tc qdisc add dev lo root netem delay 20ms` (40 ms RTT), 48 local images (2.55 MiB),
+one relay on loopback, median of 3 runs:
+
+| Mode | Request | Streams | page ms | p50 object ms | ok |
+| --- | --- | --- | --- | --- | --- |
+| wisp | after CONTINUE | 6 | 164 | 202 | 48/48 |
+| menura | after CONTINUE | 6 | 163 | 206 | 48/48 |
+| menura | with the CONNECT | 6 | 121 | 161 | 48/48 |
+
+One round trip, on the page and on every object: 42 ms off a 163 ms page at 40 ms
+RTT, which is what removing a request/CONTINUE round trip should give and all it
+should give.
+
+At 24 streams the same table is not worth reading. Identical runs of the same mode
+swing from 632 to 1336 ms wall time on this host once 24 sockets and 2.55 MiB are
+in flight behind netem, so the 24 stream column is noise on one core, not a result.
+
+The 64 KiB early budget is three orders of magnitude more than the 80 byte request
+this bench sends, and a client that abuses it gets 0x49 throttled instead of a
+buffer that grows.
+
+On a clean loopback there is nothing to win: the two shapes are the same run.
+
 ## Soak
 
     soak: 180s, rss start 4520 KiB
