@@ -2,4 +2,6 @@
 plan.md
 progress.md
 capture*.json
-tools/
+tools/probe.mjs
+tools/interop*.mjs
+tools/fixture.mjs
