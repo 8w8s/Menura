@@ -445,6 +445,10 @@ pub async fn serve(
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let _ = socket.set_nodelay(true);
+    let peer = socket
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "?".to_owned());
     if answer_plain_probe(&mut socket).await? {
         return Ok(());
     }
@@ -500,6 +504,18 @@ pub async fn serve(
     let tokens: Vec<&str> = offered.split(',').map(str::trim).collect();
     let menura = menura_enabled && tokens.contains(&"wisp+menura");
     let v1 = tokens.iter().all(|token| token.is_empty());
+    // One line per session, so an operator can see which mode a browser got
+    // without a metrics scrape.
+    eprintln!(
+        "session {peer} offered [{offered}] mode {}",
+        if v1 {
+            "v1"
+        } else if menura {
+            "menura"
+        } else {
+            "wisp"
+        }
+    );
 
     let (sink, mut source): (Sink, Source) = ws.split();
     let mut sink = Some(sink);

@@ -53,7 +53,11 @@ loopback), `MENURA_CLIENT_KEY` (64 hex characters of an Ed25519 public key; a
 value that is not 64 hex characters stops the relay at startup instead of
 quietly starting without key auth),
 `MENURA_MOTD`, `MENURA_BUFFER_PACKETS` (64), `MENURA_WINDOW_BYTES` (262144),
-`MENURA_MAX_STREAMS` (256), `MENURA_RESUME_TTL_SECS` (30),
+`MENURA_MAX_STREAMS` (256), `MENURA_PATH` (when set, a websocket upgrade has to
+arrive on exactly that path and everything else gets a 401: the one credential a
+browser can carry, because an engine client cannot send auth metadata),
+`MENURA_MAX_CONNECTIONS` (512, the cap on sessions open at once; handshakes above
+it get a 503 while plain health probes still answer 200), `MENURA_RESUME_TTL_SECS` (30),
 `MENURA_DISABLE_EXTENSIONS` (advertise stock only), `MENURA_EGRESS_ALLOW`
 (comma separated CIDRs added to the default), `MENURA_EGRESS_OPEN` (no egress
 check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
@@ -212,8 +216,9 @@ socket are all real; only the page and the service worker are absent.
 - The egress policy is a connect time filter, not a sandbox: it checks the
   address it is about to dial and it does not stop an upstream from redirecting
   or proxying further. It has no per client allowlist.
-- No global connection cap or rate limit. `MENURA_MAX_STREAMS` is per
-  connection; a client that opens many connections is not slowed down.
+- No rate limit. `MENURA_MAX_STREAMS` is per connection and
+  `MENURA_MAX_CONNECTIONS` caps the whole relay, but a client that opens many
+  connections in a burst is refused, never slowed down.
 - Throughput and latency numbers are loopback, plus one run at 40 ms RTT and
   0.5 % loss. Nothing here measures a real browser or a real network path.
 - Server side TLS termination, compression, multipath and no_std are deliberate
