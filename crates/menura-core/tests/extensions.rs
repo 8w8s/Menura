@@ -83,11 +83,13 @@ fn live_stock_relay_downgrades_to_stock_behaviour() {
 
 #[test]
 fn menura_server_negotiates_all_extensions() {
+    let challenge = [9u8; 32];
     let blob = server_extensions(
         MenuraExtensions::all(),
         true,
         Some("menura test relay"),
         true,
+        Some(&challenge),
     );
     let info = ServerInfo::parse(2, 1, &blob).expect("parse");
     assert_eq!(info.menura, MenuraExtensions::all());
@@ -97,6 +99,10 @@ fn menura_server_negotiates_all_extensions() {
     assert_eq!(negotiated.menura.bits(), MenuraExtensions::all().bits());
     assert_eq!(negotiated.version, (2, 1));
     assert_eq!(negotiated.menura.names().len(), 8);
+    let key = info.key.expect("key challenge advertised");
+    assert!(key.required);
+    assert_eq!(key.challenge, &challenge[..]);
+    assert!(info.auth_required());
 }
 
 #[test]
@@ -135,6 +141,18 @@ fn key_auth_metadata_layout() {
     assert_eq!(blob[4], 1);
     assert_eq!(&blob[5..37], &hash);
     assert_eq!(&blob[37..], &[0xaa, 0xbb]);
+    let (user, algorithm, public_key, signature) =
+        menura_core::parse_key_auth_metadata(&blob).expect("parse key metadata");
+    assert_eq!(user, "bob");
+    assert_eq!(algorithm, 1);
+    assert_eq!(public_key, hash);
+    assert_eq!(signature, &[0xaa, 0xbb]);
+    assert_eq!(menura_core::parse_key_auth_metadata(&[3, b'a']), None);
+    assert_eq!(
+        menura_core::parse_key_auth_metadata(&[0, 1, 0, 0]),
+        None,
+        "short public key is refused"
+    );
 }
 
 #[test]

@@ -284,8 +284,10 @@ pub fn server_extensions(
     udp: bool,
     motd: Option<&str>,
     password_required: bool,
+    key_challenge: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut entries = Vec::new();
+    let mut key_metadata = Vec::new();
     if udp {
         entries.push(Extension {
             id: EXT_UDP,
@@ -296,6 +298,15 @@ pub fn server_extensions(
         entries.push(Extension {
             id: EXT_PASSWORD,
             metadata: &[1],
+        });
+    }
+    if let Some(challenge) = key_challenge {
+        key_metadata.push(1);
+        key_metadata.push(ALG_ED25519);
+        key_metadata.extend_from_slice(challenge);
+        entries.push(Extension {
+            id: EXT_KEY,
+            metadata: &key_metadata,
         });
     }
     if let Some(text) = motd {
@@ -336,16 +347,27 @@ pub fn parse_password_metadata(metadata: &[u8]) -> Option<(&str, &str)> {
 pub fn key_auth_metadata(
     username: &str,
     algorithm: u8,
-    public_key_hash: &[u8; 32],
+    public_key: &[u8; 32],
     signature: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + username.len() + 1 + 32 + signature.len());
     out.push(u8::try_from(username.len()).expect("username fits u8"));
     out.extend_from_slice(username.as_bytes());
     out.push(algorithm);
-    out.extend_from_slice(public_key_hash);
+    out.extend_from_slice(public_key);
     out.extend_from_slice(signature);
     out
+}
+
+pub fn parse_key_auth_metadata(metadata: &[u8]) -> Option<(&str, u8, [u8; 32], &[u8])> {
+    let (len, rest) = metadata.split_first()?;
+    let split = *len as usize;
+    let username = core::str::from_utf8(rest.get(..split)?).ok()?;
+    let tail = rest.get(split..)?;
+    let (algorithm, tail) = tail.split_first()?;
+    let public_key: [u8; 32] = tail.get(..32)?.try_into().ok()?;
+    let signature = tail.get(32..)?;
+    Some((username, *algorithm, public_key, signature))
 }
 
 pub const ALG_ED25519: u8 = 0b0000_0001;

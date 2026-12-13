@@ -13,11 +13,12 @@ pub use codec::{
     StreamId, StreamType, VERSION_MAJOR, VERSION_MINOR,
 };
 pub use ext::{
-    client_extensions, key_auth_metadata, negotiate, parse_password_metadata, password_metadata,
-    server_extensions, KeyAuth, MenuraExt, MenuraExtensions, NegotiateError, Negotiated,
-    PasswordAuth, ServerInfo, ALG_ED25519, CLIENT_SUBPROTOCOLS, EXT_BATCH, EXT_DIAG, EXT_FLOW,
-    EXT_KEY, EXT_METERING, EXT_MOTD, EXT_PASSWORD, EXT_PICKING, EXT_PRIORITY, EXT_RACING,
-    EXT_RESUME, EXT_STREAM_OPEN, EXT_UDP, MENURA_SUBPROTOCOL,
+    client_extensions, key_auth_metadata, negotiate, parse_key_auth_metadata,
+    parse_password_metadata, password_metadata, server_extensions, KeyAuth, MenuraExt,
+    MenuraExtensions, NegotiateError, Negotiated, PasswordAuth, ServerInfo, ALG_ED25519,
+    CLIENT_SUBPROTOCOLS, EXT_BATCH, EXT_DIAG, EXT_FLOW, EXT_KEY, EXT_METERING, EXT_MOTD,
+    EXT_PASSWORD, EXT_PICKING, EXT_PRIORITY, EXT_RACING, EXT_RESUME, EXT_STREAM_OPEN, EXT_UDP,
+    MENURA_SUBPROTOCOL,
 };
 pub use flow::ByteCredit;
 pub use frame::decode as decode_ext_packet;
