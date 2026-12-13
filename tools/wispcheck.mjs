@@ -13,6 +13,7 @@ const CLIENT_INFO = Buffer.from([0x05, 0, 0, 0, 0, 0x02, 0x01]);
 const CONNECT = Buffer.concat([Buffer.from([0x01, 0x01, 0, 0, 0, 0x01, 0x50, 0x00]), Buffer.from('example.com')]);
 const GET = Buffer.from('GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n');
 const DATA = Buffer.concat([Buffer.from([0x02, 0x01, 0, 0, 0]), GET]);
+const STREAM = 1;
 
 function attempt(url) {
   return new Promise((resolve) => {
@@ -47,7 +48,15 @@ function attempt(url) {
         return;
       }
       if (stage === 1) {
-        if (type === 0x03) { stage = 2; ws.send(DATA); return; }
+        // CONTINUE on stream 0 is the session credit exchange, not permission
+        // to write: a relay that enforces the stock early-data rule closes any
+        // stream that sends DATA before its own CONTINUE arrives.
+        if (type === 0x03) {
+          if (b.readUInt32LE(1) !== STREAM) return;
+          stage = 2;
+          ws.send(DATA);
+          return;
+        }
         if (type === 0x04) return done({ ok: false, why: 'connect refused, close reason 0x' + (b[5] ?? 0).toString(16) });
         if (type === 0x05) return;
         return done({ ok: false, why: 'after CONNECT got 0x' + type.toString(16) });
