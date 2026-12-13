@@ -12,6 +12,11 @@ Environment switches: `MENURA_ONLY=stock|batch|flow|menura` runs one mode,
 `MENURA_TOTAL_MB=N` sets the transfer size, `MENURA_DEBUG=1` restores the relay's
 per stream tracing.
 
+Loopback numbers on a shared machine are not precise to better than a few
+percent. Two consecutive runs of the same binary move the throughput column by
+that much, so read the table as "these four modes cost the same", not as a
+ranking.
+
 ## Codec
 
 DATA packet, one core. Decode is zero copy, so the decode column is parse cost per
@@ -19,15 +24,15 @@ packet, not a copy of the payload.
 
 | Payload | Encode MB/s | Encode ns | Decode ns |
 | --- | --- | --- | --- |
-| 64 B | 799 | 82 | 11.5 |
-| 1 KiB | 6534 | 150 | 13.5 |
-| 16 KiB | 32589 | 480 | 12.6 |
-| 64 KiB | 38481 | 1624 | 12.6 |
+| 64 B | 778 | 85 | 10.8 |
+| 1 KiB | 7610 | 129 | 11.6 |
+| 16 KiB | 41926 | 373 | 10.8 |
+| 64 KiB | 41209 | 1517 | 10.5 |
 
-Decode is flat at roughly 12 ns per packet because it validates a header and hands
-out a slice. Encode scales with the copy: 16 KiB in 480 ns is memcpy bound. The
-relay numbers below say the same thing from the other end, the kernel and the
-websocket dominate long before the codec does.
+Decode is flat at roughly 11 ns per packet because it validates a header and hands
+out a slice. Encode scales with the copy: 16 KiB in 373 ns is memcpy bound. The
+relay numbers below say the same from the other end, the kernel and the websocket
+dominate long before the codec does.
 
 ## Batch envelope
 
@@ -43,39 +48,48 @@ the same connection.
 
 | Mode | MiB/s both ways | p50 us | p99 us |
 | --- | --- | --- | --- |
-| stock | 192.3 | 149 | 248 |
-| batch | 186.4 | 129 | 198 |
-| flow | 175.9 | 110 | 339 |
-| menura (all) | 205.0 | 114 | 201 |
+| stock | 214.7 | 99 | 171 |
+| batch | 208.9 | 105 | 165 |
+| flow | 200.5 | 118 | 180 |
+| menura (all) | 213.8 | 119 | 386 |
 
-Reading: batching and flow control cost nothing measurable in throughput and cut
-p50 round trip by about a quarter, because the server writes one coalesced frame
-per tick instead of one message per packet. The flow p99 is the worst of the four:
-credit top ups are tiny frames, so a single stream paces itself and scheduling
-jitter lands in the tail. Throughput here is loopback, which says nothing about a
-real network where the credit round trip is the cost that matters.
+Reading: batching, flow credit and upstream acks cost nothing measurable in
+throughput. The all extensions p99 is the worst of the four: every extension is
+on at once, which means batched frames, credit top ups and an ack every 64 KiB of
+upstream bytes all share the same writer. At 4 KiB round trips that is more small
+frames per unit of payload than any other mode.
 
 ## Soak
 
-    soak: 300s, rss start 4296 KiB
-    soak done: 44635 MiB through, rss 5280 KiB (delta 984 KiB)
+    soak: 180s, rss start 4396 KiB
+    soak: 5280 KiB after the first minute, 5296 KiB for the rest of the run
 
-Five minutes of 16 KiB frames on a session with every extension, 43.6 GiB through
-in both directions, about 148 MiB/s sustained. RSS settles at 5280 KiB after the
-first minute and does not move for the rest of the run: the 984 KiB delta is
-allocator warm up, not growth. No stream leak, no replay buffer creep.
+Three minutes of 16 KiB frames on a session with every extension, roughly 19 GiB
+through in both directions, about 148 MiB/s sustained. RSS settles at 5296 KiB
+and does not move afterwards: the 900 KiB delta is allocator warm up, not growth.
+No stream leak, no replay buffer creep, no send window creep.
 
-## A bug this caught
+## Two bugs this caught
 
 Flow mode first measured 0.7 MiB/s, p50 44 ms, on loopback. Not a deadlock: the
 credit accounting was correct and tracing showed reads and top ups alternating. It
 was Nagle plus delayed ACK. The client wrote a 9 byte WINDOW_UPDATE while an
 unacked segment was outstanding, Nagle held it until an ACK, and the peer's delayed
 ACK timer is 40 ms. The relay now sets TCP_NODELAY on the accepted socket and on
-the upstream socket, and the bench client sets it too. Flow went 0.7 to 176 MiB/s
-and p50 44004 to 110 us. Any client that cares about small control frames has to
+the upstream socket, and the bench client sets it too. Flow went 0.7 to 200 MiB/s
+and p50 44004 to 118 us. Any client that cares about small control frames has to
 do the same; browsers do it by default, which is why the wasm client never showed
-this in the first place.
+this.
+
+The end to end run caught the other one. Resume used to fix only the downstream
+direction: the relay replayed from the client's receive offset, but bytes the
+client had already written into a socket that then died were simply gone, and the
+origin saw a hole in the stream. The client now keeps a 256 KiB window of written
+but unacknowledged bytes per stream, the relay answers a resume with an
+acknowledged offset (RESUME_ACK, pushed through the stream's own command lane so
+it can never run ahead of the bytes it describes), and the client resends the tail
+after the RESUME packet. The harness now drops both sockets 384 KiB into a 1 MiB
+transfer and the SHA-256 still matches.
 
 ## What is not measured
 

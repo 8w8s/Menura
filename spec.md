@@ -151,6 +151,16 @@ Echo of the nonce.
 
 Declares the lane of a stream. Unknown class bytes map to 3.
 
+### 0x0b RESUME_ACK
+
+    stream u32, applied u64 little endian
+
+Cumulative acknowledgement: the relay has written `applied` bytes of this
+stream's DATA to the origin. Sent in answer to a RESUME and again every 64 KiB of
+applied bytes, so the client can forget the part of its send window that can no
+longer be lost. A client must ignore an `applied` value larger than what it
+wrote; the count never goes backwards.
+
 ## 8. Batch envelope
 
 Active only when BATCH is in the effective set. A WebSocket binary message then
@@ -178,9 +188,15 @@ Rules:
 - A sender must not emit more DATA bytes on a stream than its outstanding
   credit.
 - A receiver that consumed n bytes sends WINDOW_UPDATE with credit n.
-- Credit is saturating: it never wraps.
+- Credit is saturating: it never wraps. A peer that returns more credit than it
+  was granted is clamped to the window.
 - Streams never share credit. A fast stream cannot spend a slow stream's
   window.
+
+FLOW bounds what the relay may hold for a client. The other direction is bounded
+by the client on its own: the reference client keeps at most 256 KiB of written
+but unacknowledged bytes per stream and refuses to write more until RESUME_ACK
+catches up. That window is what makes a resend after a drop exact.
 
 ## 10. Resume
 
@@ -216,10 +232,31 @@ the relay has sent, the gap cannot be repaired: the relay answers CLOSE 0x42
 unreachable for that stream instead of skipping bytes, and the client has to open
 a fresh stream.
 
+Resume covers both directions, and they are repaired differently:
+
+- Downstream, the replay buffer above does the work.
+- Upstream, nothing on the relay can be trusted to have arrived, so the client
+  keeps everything it wrote and has not yet seen acknowledged, and resends that
+  tail on the new socket right after the RESUME packet. The relay writes it to
+  the same upstream socket, in order, after whatever it already applied.
+- The resend point comes from RESUME_ACK. The relay does not send it inline when
+  it handles RESUME: it queues an ack request on the stream's own command lane,
+  so the ack is emitted only after every DATA packet queued before it has been
+  written. Acking early would make the client skip bytes the relay had accepted
+  but not yet applied.
+- A client byte is counted as applied once `write_all` to the origin returned.
+  A relay crash therefore still loses the stream; resume survives network loss
+  and connection replacement, not process loss.
+
 Security rules: the token is a bearer secret for the session. It is never
-logged. A token that is not exactly 16 bytes is ignored, which downgrades that
-connection to non resumable. Clients must regenerate tokens per session and per
+logged. A token that is not exactly 16 bytes, or one that is all zeroes, is
+ignored, which keeps that connection out of the registry entirely so no other
+connection can attach to it. Clients must regenerate tokens per session and per
 credential.
+
+Malformed input never leaves the stream hanging: an undecodable frame or a bad
+batch envelope is answered with CLOSE 0x81 on the handshake stream and the
+connection is closed.
 
 ## 11. Priority lanes
 

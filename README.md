@@ -16,7 +16,7 @@ Four crates, one shared codec:
   pool, racing, batching, flow credit, resume, JSON events.
 - `crates/menura-server` - tokio relay. Stock v1 and v2 clients plus Menura
   clients, password and Ed25519 key auth, priority lanes, resume with byte
-  replay, flow credit.
+  replay and upstream acks, flow credit, bounded per connection buffers.
 - `crates/menura-bench` - codec, batch, relay throughput, latency and soak
   measurements.
 
@@ -55,12 +55,40 @@ TCP echo upstream. It runs twice: once with the full extension set and once with
 
     ./tools/e2e.sh
 
-Last result on the build host: 1 MiB in, 1 MiB out, hashes equal, all eight
-Menura extensions negotiated in the first run, none in the second.
+In the full run the harness also drops both sockets with `reconnect()` after
+384 KiB, while it keeps sending, and requires the transfer to finish byte exact
+over the new sockets: no duplicate bytes, no gap, no stream close. The event
+callback reads and sends from inside itself, which is what proves the client can
+be called back into while it is delivering an event.
+
+Last result on the build host: both runs 1 MiB in, 1 MiB out, hashes equal, zero
+unexpected close events, all eight Menura extensions in the first run and none in
+the second, one mid transfer reconnect in the first run.
 
 Requires node 22 or newer for a global `WebSocket`, which is what stands in for
 the browser here. The wasm module, the relay, the websocket and the upstream
 socket are all real; only the page and the service worker are absent.
+
+## Client contract
+
+- `new MenuraClient(urls[, token])`. Without a token the client mints a 16 byte
+  one from `globalThis.crypto`, which is the only sane default: a zero token
+  makes the session unresumable.
+- `on_event(callback)` receives one JSON object per event. The callback may call
+  `read`, `send`, `stats` or `reconnect` while it runs; events are queued and
+  delivered with no internal borrow held.
+- `send(stream, bytes)` returns a bool. `false` means nothing was written (the
+  channel is down, the stream is closed, or the 256 KiB send window is full) and
+  the caller must retry the same bytes later. Bytes that were written are never
+  lost: the client keeps the unacknowledged tail and resends it after a
+  reconnect.
+- `read(stream)` returns everything buffered for the stream and returns the
+  consumed byte count to the relay as flow credit.
+- A stream stays on the channel its CONNECT went out on. `reconnect()` rebuilds
+  the sockets, re-pins the streams onto them and sends RESUME with the real
+  offsets.
+- `stats()` returns JSON: per channel open, RTT in microseconds, negotiated
+  extensions; plus the union of extensions and the live stream count.
 
 ## Interop evidence
 
@@ -83,12 +111,12 @@ socket are all real; only the page and the service worker are absent.
 | --- | --- |
 | Codec, conformance fixtures | done, 17 tests |
 | Extension negotiation, downgrade, close 0x04 | done, 16 tests |
-| Server, password and key auth, stock interop, resume, replay | done, 10 integration tests + 3 unit |
+| Server, password and key auth, stock interop, resume, replay, upstream acks | done, 12 integration tests, 15 unit |
 | Channel pool, racing, RTT picking | done and tested in core |
 | Batching, flow credit, priority lanes | done, covered by server tests and the e2e run |
 | Metering, JSON-lines diag | done in core |
-| wasm client | builds, loaded and driven end to end from node |
-| Benchmarks | codec, batch, throughput, latency, 300 s soak, see benchmarks.md |
+| wasm client | builds, driven end to end from node, resumes mid transfer with no byte loss |
+| Benchmarks | codec, batch, throughput, latency, 180 s soak, see benchmarks.md |
 | Comparison against the JavaScript client | not run, needs the host product |
 | Integration branches for the host products | not prepared |
 
@@ -102,6 +130,12 @@ socket are all real; only the page and the service worker are absent.
   key rotation, no revocation list, no multiple keys.
 - Replay is bounded at 256 KiB per stream. A client that falls further behind
   than that gets CLOSE 0x42 and has to reconnect the stream from scratch.
+- The client send window is 256 KiB per stream. A caller that writes faster than
+  the origin accepts gets `false` from `send` and has to wait; nothing is queued
+  for it beyond that window.
+- An ack means the relay wrote the bytes to the origin socket, not that the
+  origin read them. A relay crash still loses the stream; resume covers network
+  loss and connection replacement.
 - Throughput and latency numbers are loopback. Nothing here measures loss or a
   real RTT.
 - Server side TLS termination, compression, multipath and no_std are deliberate
