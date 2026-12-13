@@ -63,6 +63,9 @@ impl Registry {
 struct State {
     lanes: Option<[Lane; LANES]>,
     streams: HashMap<u32, StreamHandle>,
+    /// Handed out to every CONNECT so a stream task can prove it still owns its
+    /// id when it reports a close.
+    next_epoch: u64,
     batch: bool,
     flow: bool,
     buffer_packets: u32,
@@ -92,6 +95,7 @@ impl SessionShared {
             state: Mutex::new(State {
                 lanes: None,
                 streams: HashMap::new(),
+                next_epoch: 1,
                 batch: menura.has(MenuraExt::Batch),
                 flow: menura.has(MenuraExt::Flow),
                 buffer_packets: config.buffer_packets,
@@ -155,9 +159,23 @@ impl SessionShared {
         }
     }
 
-    pub async fn on_stream_closed(&self, id: StreamId, reason: CloseReason) {
-        let lane = self.lane_of(id).await;
-        self.state.lock().await.streams.remove(&id.0);
+    pub async fn on_stream_closed(&self, epoch: u64, id: StreamId, reason: CloseReason) {
+        let lane = {
+            let mut state = self.state.lock().await;
+            match state.streams.get(&id.0) {
+                // A newer CONNECT owns this id now. Reporting a close for it
+                // would take down a stream this task no longer speaks for.
+                Some(handle) if handle.epoch == epoch => {
+                    let lane = handle.priority.to_u8() as usize;
+                    state.streams.remove(&id.0);
+                    Some(lane)
+                }
+                _ => None,
+            }
+        };
+        let Some(lane) = lane else {
+            return;
+        };
         let closed = Packet::Close { stream: id, reason }.encode();
         self.send_lane(lane, closed).await;
     }
@@ -578,15 +596,28 @@ pub async fn serve(
                     };
                     let (command, receiver) = mpsc::channel(64);
                     let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));
-                    shared.state.lock().await.streams.insert(
-                        stream.0,
-                        StreamHandle {
-                            cmd: command,
-                            priority: Priority::Other,
-                            offsets: offsets.clone(),
-                        },
-                    );
-                    stream::spawn(shared.clone(), spec, receiver, offsets);
+                    let epoch = {
+                        let mut state = shared.state.lock().await;
+                        // A reused stream id replaces the old stream. Stop the
+                        // old task first and give the new one a fresh epoch, so
+                        // the old task's shutdown cannot remove the new handle.
+                        if let Some(old) = state.streams.remove(&stream.0) {
+                            let _ = old.cmd.try_send(StreamCmd::Close);
+                        }
+                        let epoch = state.next_epoch;
+                        state.next_epoch = epoch.wrapping_add(1);
+                        state.streams.insert(
+                            stream.0,
+                            StreamHandle {
+                                cmd: command,
+                                priority: Priority::Other,
+                                offsets: offsets.clone(),
+                                epoch,
+                            },
+                        );
+                        epoch
+                    };
+                    stream::spawn(shared.clone(), spec, receiver, offsets, epoch);
                 }
                 Ok(Packet::Data { stream, payload }) => {
                     let Some(shared) = session.clone() else {
