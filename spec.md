@@ -73,7 +73,7 @@ survive a Menura INFO, and how future extensions stay additive.
 | --- | --- | --- | --- |
 | 0x01 | UDP | both | UDP streams are supported |
 | 0x02 | PASSWORD | both | password auth; server metadata byte 1 = required, client metadata = `len u8, username, password` |
-| 0x03 | KEY | both | key auth; server metadata = `required u8, algorithms u8, challenge` |
+| 0x03 | KEY | both | key auth; server metadata = `required u8, algorithms u8, challenge`, client metadata = `len u8, username, algorithm u8, public_key[32], signature[64]` |
 | 0x04 | MOTD | server | UTF-8 message of the day |
 | 0x05 | STREAM_OPEN | server | server confirms stream open with CONTINUE |
 | 0x40 | RACING | both | connection racing accepted |
@@ -129,8 +129,9 @@ Adds byte credit to a stream. Only after FLOW is negotiated.
       send_offset u64 little endian
 
 Sent by the client immediately after reconnecting and re-sending INFO with the
-same token. Offsets are informational in v1: the server keeps its own counts and
-uses the ids to decide which upstream sockets to keep.
+same token. The ids decide which upstream sockets survive; `recv_offset` is where
+the replay starts for each surviving stream; `send_offset` is informational, the
+relay counts bytes it received itself.
 
 ### 0x08 PING
 
@@ -202,6 +203,19 @@ Lifecycle:
 6. No RESUME arrives within the TTL: every stream is closed and the session is
    dropped from the registry.
 
+Replay: the relay keeps the last 256 KiB it sent per stream. On RESUME it
+re-emits the buffered bytes from the offset the client reports, so a client that
+already consumed part of the stream gets only the tail it missed.
+
+`recv_offset` counts bytes the client has received on that stream, not bytes it
+has handed to the application. Bytes buffered but not read still count as
+received, which is what keeps a resumed stream contiguous.
+
+If `recv_offset` is older than the start of the replay buffer, or ahead of what
+the relay has sent, the gap cannot be repaired: the relay answers CLOSE 0x42
+unreachable for that stream instead of skipping bytes, and the client has to open
+a fresh stream.
+
 Security rules: the token is a bearer secret for the session. It is never
 logged. A token that is not exactly 16 bytes is ignored, which downgrades that
 connection to non resumable. Clients must regenerate tokens per session and per
@@ -234,8 +248,12 @@ meaning.
 - Auth is enforced before any stream opens. With a password configured, a client
   that does not present extension 0x02 gets CLOSE 0xc2, and a wrong secret gets
   CLOSE 0xc0. Comparison is constant time over the password bytes.
-- Key auth (0x03) is specified but not implemented in this version. Servers
-  advertise it only when they can verify it.
+- Key auth (0x03) is Ed25519, algorithm id 0x01. The challenge is 32 random
+  bytes per connection. The signature covers the challenge and is checked with
+  strict verification against the public key the operator configured. No KEY
+  entry gets CLOSE 0xc2; a wrong signature, a foreign public key, an unknown
+  algorithm or a malformed metadata blob gets CLOSE 0xc1. One key per server, no
+  rotation, no revocation list.
 - Menura never terminates TLS to destinations. The encrypted bytes stay
   encrypted end to end; the relay only sees ciphertext and the destination
   hostname.
@@ -248,5 +266,5 @@ meaning.
 ## 14. Not in this version
 
 UDP beyond stock WISP, tunnel compression, server side TLS termination,
-multipath upstreams, key auth verification, and per stream offset trimming on
-resume.
+multipath upstreams, key rotation, replay buffers larger than 256 KiB, and server
+side deduplication of client bytes across a resume.
