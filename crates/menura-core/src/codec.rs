@@ -256,9 +256,7 @@ pub fn decode_extensions(mut data: &[u8]) -> Result<Vec<Extension<'_>>, CodecErr
         let id = head[0];
         let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
         let rest = &data[HEADER_LEN..];
-        let metadata = rest
-            .get(..len)
-            .ok_or(CodecError::ExtensionLengthOverflow)?;
+        let metadata = rest.get(..len).ok_or(CodecError::ExtensionLengthOverflow)?;
         extensions.push(Extension { id, metadata });
         data = &rest[len..];
     }

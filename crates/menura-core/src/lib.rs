@@ -4,7 +4,7 @@ mod codec;
 mod stream;
 
 pub use codec::{
-    CloseReason, CodecError, Extension, Packet, StreamId, StreamType, VERSION_MAJOR, VERSION_MINOR,
-    decode, decode_extensions, encode_extensions,
+    decode, decode_extensions, encode_extensions, CloseReason, CodecError, Extension, Packet,
+    StreamId, StreamType, VERSION_MAJOR, VERSION_MINOR,
 };
 pub use stream::StreamState;

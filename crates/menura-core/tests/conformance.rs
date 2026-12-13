@@ -2,8 +2,8 @@
 //! (wisp-protocol v2 branch, protocol.md).
 
 use menura_core::{
-    CloseReason, CodecError, Extension, Packet, StreamId, StreamType, decode, decode_extensions,
-    encode_extensions,
+    decode, decode_extensions, encode_extensions, CloseReason, CodecError, Extension, Packet,
+    StreamId, StreamType,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -254,10 +254,7 @@ fn decode_rejects_extension_length_past_end() {
         decode_extensions(&[0x01, 0x04, 0x00, 0x00, 0x00, 0x00]),
         Err(CodecError::ExtensionLengthOverflow)
     );
-    assert_eq!(
-        decode_extensions(&[0x01, 0x00]),
-        Err(CodecError::Truncated)
-    );
+    assert_eq!(decode_extensions(&[0x01, 0x00]), Err(CodecError::Truncated));
 }
 
 #[test]
