@@ -388,18 +388,37 @@ async fn resume_reattaches_after_websocket_drop() {
     ws.send(Message::Binary(menura_core::encode_batch(&[data])))
         .await
         .expect("data after resume");
-    let frame = next_frame(&mut ws).await;
-    let packets = decode_batch(&frame).expect("batch");
+    // A resume is answered with the applied offset before the next echo, so
+    // control frames can come first.
     let mut echoed = None;
-    for packet in packets {
-        if let Ok(Packet::Data { payload, .. }) = decode(packet) {
-            echoed = Some(payload.to_vec());
+    let mut applied = None;
+    for _ in 0..4 {
+        let frame = next_frame(&mut ws).await;
+        let packets = decode_batch(&frame).expect("batch");
+        for packet in packets {
+            if let Ok(Packet::Data { payload, .. }) = decode(packet) {
+                echoed = Some(payload.to_vec());
+            }
+            if let Ok(ExtPacket::Ack {
+                applied: offset, ..
+            }) = decode_ext_packet(packet)
+            {
+                applied = Some(offset);
+            }
+            if let Ok(Packet::Close { reason, .. }) = decode(packet) {
+                panic!("stream closed after resume: {reason:?}");
+            }
         }
-        if let Ok(Packet::Close { reason, .. }) = decode(packet) {
-            panic!("stream closed after resume: {reason:?}");
+        if echoed.is_some() && applied.is_some() {
+            break;
         }
     }
     assert_eq!(echoed.expect("echo after resume"), b"after".to_vec());
+    assert_eq!(
+        applied.expect("ack after resume"),
+        6,
+        "the relay must report how much of the stream it wrote upstream"
+    );
 }
 
 fn keypair(seed: u8) -> ed25519_dalek::SigningKey {
@@ -503,6 +522,120 @@ async fn key_auth_rejects_missing_signature() {
             stream: StreamId::HANDSHAKE,
             reason: CloseReason::AuthRequired
         }
+    );
+}
+
+fn stock_data(frame: &[u8]) -> Vec<u8> {
+    match decode(frame) {
+        Ok(Packet::Data { payload, .. }) => payload.to_vec(),
+        other => panic!("expected data, got {other:?}"),
+    }
+}
+
+async fn stock_session(port: u16, stream: StreamId) -> Client {
+    let mut ws = connect(port, "wisp").await;
+    let _ = next_frame(&mut ws).await;
+    send_info(
+        &mut ws,
+        MenuraExtensions::none(),
+        Some(("menura", "secret")),
+    )
+    .await;
+    let _ = next_frame(&mut ws).await;
+    let _ = stream;
+    ws
+}
+
+#[tokio::test]
+async fn sessions_without_a_token_do_not_share_state() {
+    let echo = echo_server().await;
+    let port = menura_server(Some("secret")).await;
+
+    let mut first = stock_session(port, StreamId(1)).await;
+    send(
+        &mut first,
+        Packet::Connect {
+            stream: StreamId(1),
+            kind: StreamType::Tcp,
+            port: echo,
+            hostname: "127.0.0.1",
+        },
+    )
+    .await;
+    let _ = next_frame(&mut first).await;
+
+    // Same stream id on a second connection: without isolation this second
+    // session would take over the first one's upstream socket.
+    let mut second = stock_session(port, StreamId(1)).await;
+    send(
+        &mut second,
+        Packet::Connect {
+            stream: StreamId(1),
+            kind: StreamType::Tcp,
+            port: echo,
+            hostname: "127.0.0.1",
+        },
+    )
+    .await;
+    let _ = next_frame(&mut second).await;
+
+    send(
+        &mut first,
+        Packet::Data {
+            stream: StreamId(1),
+            payload: b"first",
+        },
+    )
+    .await;
+    send(
+        &mut second,
+        Packet::Data {
+            stream: StreamId(1),
+            payload: b"second",
+        },
+    )
+    .await;
+
+    assert_eq!(stock_data(&next_frame(&mut first).await), b"first".to_vec());
+    assert_eq!(
+        stock_data(&next_frame(&mut second).await),
+        b"second".to_vec()
+    );
+}
+
+#[tokio::test]
+async fn refused_upstream_closes_the_stream() {
+    let port = menura_server(Some("secret")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let mut ws = stock_session(port, StreamId(4)).await;
+    send(
+        &mut ws,
+        Packet::Connect {
+            stream: StreamId(4),
+            kind: StreamType::Tcp,
+            port: dead,
+            hostname: "127.0.0.1",
+        },
+    )
+    .await;
+
+    let mut reason = None;
+    for _ in 0..4 {
+        let frame = next_frame(&mut ws).await;
+        if let Ok(Packet::Close { reason: closed, .. }) = decode(&frame) {
+            reason = Some(closed);
+            break;
+        }
+    }
+    assert!(
+        matches!(
+            reason,
+            Some(CloseReason::Refused) | Some(CloseReason::Unreachable)
+        ),
+        "a failed connect has to be reported, got {reason:?}"
     );
 }
 

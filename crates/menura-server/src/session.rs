@@ -10,8 +10,8 @@ use futures_util::{SinkExt, StreamExt};
 use menura_core::{
     decode, decode_batch, decode_ext_packet, decode_extensions, encode_batch, negotiate,
     parse_key_auth_metadata, parse_password_metadata, server_extensions, CloseReason, ExtPacket,
-    MenuraExt, MenuraExtensions, Packet, ServerInfo, StreamId, StreamType, ALG_ED25519, EXT_KEY,
-    EXT_PASSWORD, VERSION_MAJOR, VERSION_MINOR,
+    MenuraExt, MenuraExtensions, Packet, Priority, ServerInfo, StreamId, StreamType, ALG_ED25519,
+    EXT_KEY, EXT_PASSWORD, VERSION_MAJOR, VERSION_MINOR,
 };
 use rand::RngCore;
 use tokio::net::TcpStream;
@@ -21,18 +21,22 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
 
-use crate::stream::{self, StreamCmd, StreamHandle};
+use crate::stream::{self, Offsets, StreamCmd, StreamHandle};
 use crate::Config;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 type Sink = SplitSink<WebSocketStream<TcpStream>, Message>;
 type Source = SplitStream<WebSocketStream<TcpStream>>;
-type Lane = mpsc::UnboundedSender<Vec<u8>>;
+type Lane = mpsc::Sender<Vec<u8>>;
 
 const LANES: usize = 4;
 const MAX_BATCH: usize = 64;
 const RESUME_TOKEN_LEN: usize = 16;
+/// Packets a writer lane may hold before the producer waits. This is the relay's
+/// memory bound per connection: without it a client that stops reading from the
+/// websocket would let the upstream buffering grow without limit.
+const LANE_CAPACITY: usize = 64;
 
 #[derive(Default)]
 pub struct Registry {
@@ -69,13 +73,22 @@ struct State {
 
 pub struct SessionShared {
     token: [u8; RESUME_TOKEN_LEN],
+    /// Only registered sessions take part in resume. A session without a real
+    /// token must never be reachable from another connection.
+    registered: bool,
     state: Mutex<State>,
 }
 
 impl SessionShared {
-    fn new(token: [u8; RESUME_TOKEN_LEN], config: &Config, menura: MenuraExtensions) -> Self {
+    fn new(
+        token: [u8; RESUME_TOKEN_LEN],
+        registered: bool,
+        config: &Config,
+        menura: MenuraExtensions,
+    ) -> Self {
         Self {
             token,
+            registered,
             state: Mutex::new(State {
                 lanes: None,
                 streams: HashMap::new(),
@@ -93,74 +106,102 @@ impl SessionShared {
         &self.token
     }
 
-    pub async fn on_stream_open(&self, id: StreamId, window: u32, flow: bool) {
+    /// Lane a stream's packets go on, from its current priority class.
+    async fn lane_of(&self, id: StreamId) -> usize {
         let state = self.state.lock().await;
+        state
+            .streams
+            .get(&id.0)
+            .map_or(LANES - 1, |handle| handle.priority.to_u8() as usize)
+    }
+
+    /// Sends one packet on a lane.
+    ///
+    /// The sender is cloned out of the state lock before awaiting, so a full
+    /// lane parks this caller (back pressure up to TCP) without holding the
+    /// session lock and without blocking other lanes.
+    async fn send_lane(&self, lane: usize, bytes: Vec<u8>) {
+        let sender = {
+            let state = self.state.lock().await;
+            state
+                .lanes
+                .as_ref()
+                .map(|lanes| lanes[lane.min(LANES - 1)].clone())
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(bytes).await;
+        }
+    }
+
+    pub async fn on_stream_open(&self, id: StreamId, window: u32, flow: bool) {
+        let lane = self.lane_of(id).await;
+        let buffer_packets = self.state.lock().await.buffer_packets;
         let opened = Packet::Continue {
             stream: id,
-            buffer_remaining: state.buffer_packets,
+            buffer_remaining: buffer_packets,
         }
         .encode();
-        push_stream(&state, id, opened);
+        self.send_lane(lane, opened).await;
         if flow {
-            push_stream(
-                &state,
-                id,
+            self.send_lane(
+                lane,
                 ExtPacket::WindowUpdate {
                     stream: id,
                     credit: window,
                 }
                 .encode(),
-            );
+            )
+            .await;
         }
     }
 
     pub async fn on_stream_closed(&self, id: StreamId, reason: CloseReason) {
-        let mut state = self.state.lock().await;
-        state.streams.remove(&id.0);
+        let lane = self.lane_of(id).await;
+        self.state.lock().await.streams.remove(&id.0);
         let closed = Packet::Close { stream: id, reason }.encode();
-        push_stream(&state, id, closed);
+        self.send_lane(lane, closed).await;
+    }
+
+    /// Cumulative acknowledgement of the bytes written upstream on `id`.
+    ///
+    /// A client that resumes resends everything after the last ack, so this is
+    /// the relay's promise about what it has already applied to the origin.
+    pub async fn ack(&self, id: StreamId, applied: u64) {
+        self.enqueue_system(
+            ExtPacket::Ack {
+                stream: id,
+                applied,
+            }
+            .encode(),
+        )
+        .await;
     }
 
     pub async fn emit_data(&self, id: StreamId, chunk: Vec<u8>) {
-        let state = self.state.lock().await;
+        let lane = self.lane_of(id).await;
         let packet = Packet::Data {
             stream: id,
             payload: &chunk,
         }
         .encode();
-        push_stream(&state, id, packet);
+        self.send_lane(lane, packet).await;
     }
 
-    async fn enqueue_system(&self, bytes: Vec<u8>) {
-        let state = self.state.lock().await;
-        push(&state, 0, bytes);
-    }
-}
-
-fn push(state: &State, lane: usize, bytes: Vec<u8>) {
-    if let Some(lanes) = &state.lanes {
-        let _ = lanes[lane.min(LANES - 1)].send(bytes);
+    pub(crate) async fn enqueue_system(&self, bytes: Vec<u8>) {
+        self.send_lane(0, bytes).await;
     }
 }
 
-fn push_stream(state: &State, id: StreamId, bytes: Vec<u8>) {
-    let lane = state
-        .streams
-        .get(&id.0)
-        .map_or(LANES - 1, |handle| handle.priority.to_u8() as usize);
-    push(state, lane, bytes);
-}
-
-fn lanes() -> ([Lane; LANES], [mpsc::UnboundedReceiver<Vec<u8>>; LANES]) {
+fn lanes() -> ([Lane; LANES], [mpsc::Receiver<Vec<u8>>; LANES]) {
     let mut senders = Vec::with_capacity(LANES);
     let mut receivers = Vec::with_capacity(LANES);
     for _ in 0..LANES {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(LANE_CAPACITY);
         senders.push(tx);
         receivers.push(rx);
     }
     let senders: [Lane; LANES] = senders.try_into().expect("lanes");
-    let receivers: [mpsc::UnboundedReceiver<Vec<u8>>; LANES] = receivers.try_into().expect("lanes");
+    let receivers: [mpsc::Receiver<Vec<u8>>; LANES] = receivers.try_into().expect("lanes");
     (senders, receivers)
 }
 
@@ -170,7 +211,7 @@ async fn attach(shared: &Arc<SessionShared>, sink: Sink, batch: bool) {
     tokio::spawn(writer(sink, receivers, batch));
 }
 
-async fn writer(mut sink: Sink, lanes: [mpsc::UnboundedReceiver<Vec<u8>>; LANES], batch: bool) {
+async fn writer(mut sink: Sink, lanes: [mpsc::Receiver<Vec<u8>>; LANES], batch: bool) {
     let [mut r0, mut r1, mut r2, mut r3] = lanes;
     loop {
         let ready = tokio::select! {
@@ -186,11 +227,11 @@ async fn writer(mut sink: Sink, lanes: [mpsc::UnboundedReceiver<Vec<u8>>; LANES]
         let mut packets = vec![first];
         if batch {
             let lanes = [&mut r0, &mut r1, &mut r2, &mut r3];
-            for lane in lanes.into_iter().skip(first_lane) {
+            'fill: for lane in lanes.into_iter().skip(first_lane) {
                 while let Ok(packet) = lane.try_recv() {
                     packets.push(packet);
                     if packets.len() >= MAX_BATCH {
-                        break;
+                        break 'fill;
                     }
                 }
             }
@@ -428,15 +469,30 @@ pub async fn serve(
                     )
                     .map_err(|_| "incompatible extensions")?;
                     batch = negotiated.menura.has(MenuraExt::Batch);
-                    let token = token_from(extensions).unwrap_or([0u8; RESUME_TOKEN_LEN]);
-                    let shared = match registry.get(&token) {
-                        Some(existing) => existing,
-                        None => {
-                            let created =
-                                Arc::new(SessionShared::new(token, &config, negotiated.menura));
-                            registry.insert(token, created.clone());
-                            created
-                        }
+                    let token =
+                        token_from(extensions).filter(|token| token.iter().any(|byte| *byte != 0));
+                    let shared = match token {
+                        Some(token) => match registry.get(&token) {
+                            Some(existing) => existing,
+                            None => {
+                                let created = Arc::new(SessionShared::new(
+                                    token,
+                                    true,
+                                    &config,
+                                    negotiated.menura,
+                                ));
+                                registry.insert(token, created.clone());
+                                created
+                            }
+                        },
+                        // No token, no resume. The session stays local to this
+                        // connection so nothing else can find it or take it over.
+                        None => Arc::new(SessionShared::new(
+                            [0u8; RESUME_TOKEN_LEN],
+                            false,
+                            &config,
+                            negotiated.menura,
+                        )),
                     };
                     {
                         let mut state = shared.state.lock().await;
@@ -485,6 +541,7 @@ pub async fn serve(
                         }
                         let created = Arc::new(SessionShared::new(
                             [0u8; RESUME_TOKEN_LEN],
+                            false,
                             &config,
                             MenuraExtensions::none(),
                         ));
@@ -519,14 +576,44 @@ pub async fn serve(
                         window,
                         flow,
                     };
-                    let handle = stream::spawn(shared.clone(), spec);
-                    shared.state.lock().await.streams.insert(stream.0, handle);
+                    let (command, receiver) = mpsc::channel(64);
+                    let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));
+                    shared.state.lock().await.streams.insert(
+                        stream.0,
+                        StreamHandle {
+                            cmd: command,
+                            priority: Priority::Other,
+                            offsets: offsets.clone(),
+                        },
+                    );
+                    stream::spawn(shared.clone(), spec, receiver, offsets);
                 }
                 Ok(Packet::Data { stream, payload }) => {
-                    if let Some(shared) = &session {
+                    let Some(shared) = session.clone() else {
+                        continue;
+                    };
+                    let command = {
                         let state = shared.state.lock().await;
-                        if let Some(handle) = state.streams.get(&stream.0) {
-                            let _ = handle.cmd.try_send(StreamCmd::Data(payload.to_vec()));
+                        state
+                            .streams
+                            .get(&stream.0)
+                            .map(|handle| handle.cmd.clone())
+                    };
+                    if let Some(command) = command {
+                        if command
+                            .send(StreamCmd::Data(payload.to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            shared
+                                .enqueue_system(
+                                    Packet::Close {
+                                        stream,
+                                        reason: CloseReason::Unreachable,
+                                    }
+                                    .encode(),
+                                )
+                                .await;
                         }
                     }
                 }
@@ -579,6 +666,11 @@ pub async fn serve(
                                 if let Some(handle) = state.streams.get(&entry.stream.0) {
                                     let _ =
                                         handle.cmd.try_send(StreamCmd::Replay(entry.recv_offset));
+                                    // Ask for the applied offset on the same lane, so
+                                    // the ack is only sent after everything queued
+                                    // here is written and the client's resend point
+                                    // cannot skip bytes.
+                                    let _ = handle.cmd.try_send(StreamCmd::Ack);
                                 }
                             }
                             let missing: Vec<StreamId> = entries
@@ -604,7 +696,7 @@ pub async fn serve(
                                 .enqueue_system(ExtPacket::Pong { nonce }.encode())
                                 .await;
                         }
-                        ExtPacket::Pong { .. } => {}
+                        ExtPacket::Pong { .. } | ExtPacket::Ack { .. } => {}
                     }
                 }
             }
@@ -620,7 +712,12 @@ pub async fn serve(
             let mut state = shared.state.lock().await;
             state.lanes = None;
         }
-        let ttl = config.resume_ttl.max(Duration::from_millis(1));
+        let registered = shared.registered;
+        let ttl = if registered {
+            config.resume_ttl.max(Duration::from_millis(1))
+        } else {
+            Duration::from_millis(1)
+        };
         let registry = registry.clone();
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
@@ -633,7 +730,9 @@ pub async fn serve(
             }
             let token = shared.token;
             drop(state);
-            registry.remove(&token);
+            if registered {
+                registry.remove(&token);
+            }
         });
     }
 
