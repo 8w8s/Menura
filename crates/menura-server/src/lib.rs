@@ -218,4 +218,23 @@ mod tests {
             .egress
             .permits("169.254.169.254".parse().expect("v4")));
     }
+
+    #[test]
+    fn a_plain_probe_gets_a_status_and_an_upgrade_does_not() {
+        use crate::session::plain_reply;
+
+        let probe = plain_reply("GET / HTTP/1.1\r\nhost: relay\r\n\r\n").expect("plain probe");
+        assert!(probe.starts_with("HTTP/1.1 200 OK"), "{:?}", probe);
+        assert!(plain_reply("GET /healthz HTTP/1.1\r\n\r\n")
+            .expect("health probe")
+            .starts_with("HTTP/1.1 200 OK"));
+        assert!(plain_reply("GET /wisp HTTP/1.1\r\n\r\n")
+            .expect("unknown path")
+            .starts_with("HTTP/1.1 404 Not Found"));
+        assert!(plain_reply("").is_none());
+        let upgrade =
+            "GET /wisp HTTP/1.1\r\nHost: relay\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        assert!(plain_reply(upgrade).is_none());
+        assert!(plain_reply("GET / HTTP/1.1\r\nupgrade: WebSocket\r\n\r\n").is_none());
+    }
 }

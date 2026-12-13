@@ -14,6 +14,7 @@ use menura_core::{
     EXT_KEY, EXT_PASSWORD, VERSION_MAJOR, VERSION_MINOR,
 };
 use rand::RngCore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -374,14 +375,79 @@ async fn reject(sink: &mut Option<Sink>, stats: &Stats, reason: CloseReason) -> 
     Ok(())
 }
 
+/// Response for a request that is not a WebSocket upgrade.
+///
+/// A host probes a deployment with a plain GET before routing traffic to it, and
+/// a relay that only speaks WebSocket answers that probe with a failed handshake,
+/// which reads as "service unhealthy". `None` means the head is a real upgrade
+/// and must reach tungstenite untouched.
+pub(crate) fn plain_reply(head: &str) -> Option<&'static str> {
+    if head.is_empty() || head.to_ascii_lowercase().contains("upgrade: websocket") {
+        return None;
+    }
+    let target = head.split_whitespace().nth(1).unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/");
+    match path {
+        "/" | "/health" | "/healthz" | "/ready" | "/readyz" => Some(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 3\r\nconnection: close\r\n\r\nok\n",
+        ),
+        _ => Some(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 10\r\nconnection: close\r\n\r\nnot found\n",
+        ),
+    }
+}
+
+fn head_complete(buf: &[u8]) -> bool {
+    buf.windows(2).any(|w| w == b"\n\n") || buf.windows(4).any(|w| w == b"\r\n\r\n")
+}
+
+/// Answers a plain HTTP request on this connection and closes it. Returns true
+/// when the request was consumed here, false when it is a WebSocket upgrade the
+/// caller must carry on with.
+pub(crate) async fn answer_plain_probe(socket: &mut TcpStream) -> std::io::Result<bool> {
+    const HEAD_MAX: usize = 8192;
+    let mut buf = [0u8; HEAD_MAX];
+    let mut filled = 0;
+    for _ in 0..50 {
+        match socket.peek(&mut buf[filled..]).await {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if head_complete(&buf[..filled]) || filled == HEAD_MAX {
+                    break;
+                }
+            }
+            Err(_) => return Ok(false),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    if filled == 0 {
+        return Ok(false);
+    }
+    let head = String::from_utf8_lossy(&buf[..filled]).into_owned();
+    let Some(reply) = plain_reply(&head) else {
+        return Ok(false);
+    };
+    let mut consumed = vec![0u8; filled];
+    if socket.read_exact(&mut consumed).await.is_err() {
+        return Ok(false);
+    }
+    socket.write_all(reply.as_bytes()).await?;
+    let _ = socket.shutdown().await;
+    Ok(true)
+}
+
 pub async fn serve(
-    socket: TcpStream,
+    mut socket: TcpStream,
     config: Config,
     registry: Arc<Registry>,
     stats: Arc<Stats>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let _ = socket.set_nodelay(true);
+    if answer_plain_probe(&mut socket).await? {
+        return Ok(());
+    }
     let max_frame_bytes = config.max_frame_bytes;
     let limits = Some(WebSocketConfig {
         max_message_size: Some(max_frame_bytes),
