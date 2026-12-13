@@ -58,6 +58,10 @@ struct StreamSlot {
     acked: u64,
     /// Written but not yet acknowledged bytes, oldest first.
     out: VecDeque<u8>,
+    /// A RESUME went out on a new channel and its ack has not come back yet.
+    /// The tail in `out` is resent only after that ack, so bytes the relay
+    /// already applied to the origin are not written there twice.
+    awaiting_ack: bool,
     /// Set once the relay closed the stream. The slot survives until the
     /// application has drained what was already buffered.
     closed: Option<u8>,
@@ -254,6 +258,7 @@ impl MenuraClient {
                 sent: 0,
                 acked: 0,
                 out: VecDeque::new(),
+                awaiting_ack: false,
                 closed: None,
             },
         );
@@ -698,6 +703,7 @@ fn handle_frame(inner: &mut Inner, channel: u8, frame: &[u8]) {
                 }
             }
             Ok(ExtPacket::Ack { stream, applied }) => {
+                let mut resend: Vec<Vec<u8>> = Vec::new();
                 if let Some(slot) = inner.streams.get_mut(&stream.0) {
                     // Never drop past what was written: a stale or bogus ack
                     // must not make the client forget bytes the relay still owes
@@ -709,6 +715,21 @@ fn handle_frame(inner: &mut Inner, channel: u8, frame: &[u8]) {
                         slot.out.drain(..count);
                         slot.acked = applied;
                     }
+                    if slot.awaiting_ack {
+                        slot.awaiting_ack = false;
+                        let bytes: Vec<u8> = slot.out.iter().copied().collect();
+                        resend = bytes.chunks(RESEND_CHUNK).map(|c| c.to_vec()).collect();
+                    }
+                }
+                for chunk in resend {
+                    inner.emit(
+                        channel,
+                        Packet::Data {
+                            stream,
+                            payload: &chunk,
+                        }
+                        .encode(),
+                    );
                 }
             }
             _ => {}
@@ -739,30 +760,14 @@ fn resume_on(inner: &mut Inner, channel: u8) {
     }
     let packet = ExtPacket::Resume { entries }.encode();
     inner.emit(channel, packet);
-    // Resend the unacknowledged tail. Without this a drop in the last round trip
-    // loses client bytes, because nothing else would ever ask for them again.
-    let resend: Vec<(StreamId, Vec<u8>)> = inner
-        .streams
-        .values()
-        .filter(|slot| !slot.out.is_empty())
-        .flat_map(|slot| {
-            let id = slot.id;
-            let bytes: Vec<u8> = slot.out.iter().copied().collect();
-            bytes
-                .chunks(RESEND_CHUNK)
-                .map(move |chunk| (id, chunk.to_vec()))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    for (id, chunk) in resend {
-        inner.emit(
-            channel,
-            Packet::Data {
-                stream: id,
-                payload: &chunk,
-            }
-            .encode(),
-        );
+    // The unacknowledged tail is resent by the ack handler, not here. The relay
+    // acks the offset it actually applied to the origin, and resending before
+    // that ack lands writes the overlap to the origin twice: the end to end run
+    // caught exactly that as 32 KiB of duplicate echo.
+    for slot in inner.streams.values_mut() {
+        if slot.channel == channel {
+            slot.awaiting_ack = true;
+        }
     }
 }
 
