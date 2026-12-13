@@ -1,6 +1,6 @@
 [package]
 name = "menura-core"
-version = "0.1.0"
+version.workspace = true
 description = "WISP 2.1 wire codec, stream state and extension registry"
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "menura-bench"
-version = "0.1.0"
+version.workspace = true
 description = "Codec and relay benchmarks for Menura"
 edition.workspace = true
 rust-version.workspace = true

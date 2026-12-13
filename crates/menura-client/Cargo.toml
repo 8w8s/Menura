@@ -1,6 +1,6 @@
 [package]
 name = "menura-client"
-version = "0.1.0"
+version.workspace = true
 description = "Menura client: stock WISP 2.1 with negotiated Menura extensions"
 edition.workspace = true
 rust-version.workspace = true
@@ -16,14 +16,7 @@ js-sys = "0.3"
 
 [dependencies.web-sys]
 version = "0.3"
-features = [
-  "BinaryType",
-  "CloseEvent",
-  "Event",
-  "MessageEvent",
-  "WebSocket",
-  "console",
-]
+features = ["BinaryType", "MessageEvent", "WebSocket"]
 
 [lints]
 workspace = true

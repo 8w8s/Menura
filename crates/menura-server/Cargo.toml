@@ -1,6 +1,6 @@
 [package]
 name = "menura-server"
-version = "0.1.0"
+version.workspace = true
 description = "Menura relay: stock WISP 2.1 plus Menura extensions"
 edition.workspace = true
 rust-version.workspace = true
@@ -17,5 +17,3 @@ rand = "0.8"
 [lints]
 workspace = true
 
-[dev-dependencies]
-ed25519-dalek = "2"
