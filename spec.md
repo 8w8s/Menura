@@ -1,0 +1,252 @@
+# Menura wire extensions
+
+Version 1, extension set 0.1. This document is normative for Menura peers. Stock
+WISP 2.1 behaviour is unchanged and stays the compatibility floor.
+
+## 1. Scope
+
+Menura is a WISP 2.1 transport with negotiated extensions. A Menura peer must be
+able to talk to a stock relay with byte-identical stock frames, and a stock peer
+must be able to talk to a Menura relay without noticing anything beyond the
+stock INFO packet.
+
+Everything below 0x06 is stock WISP 2.1. Everything at 0x06 and above is Menura
+and only exists after both sides agreed on the extension in INFO.
+
+## 2. Transport and subprotocol
+
+The transport is a WebSocket carrying binary messages. Each WebSocket message
+carries one WISP packet, except when the batch extension is active (section 8).
+
+The client offers these tokens in `Sec-WebSocket-Protocol`, in this order:
+
+1. `wisp`
+2. `wisp+menura`
+
+The order matters. Several deployed relays only complete the upgrade when
+`wisp` appears in the offer, so `wisp` is always present and always first.
+
+The server echoes exactly one token:
+
+- `wisp+menura` when it supports Menura and the token was offered,
+- `wisp` otherwise.
+
+The token the server echoes decides whether extensions may be used. A client
+that sees `wisp` behaves like a stock client for the rest of the connection,
+with no Menura bytes on the wire. A server that sees only `wisp` offers no
+Menura extension in INFO.
+
+## 3. Packet layout recap (stock)
+
+Every packet starts with a 5 byte header: 1 byte type, 4 byte little endian
+stream id.
+
+| Type | Name | Payload |
+| --- | --- | --- |
+| 0x01 | CONNECT | stream type u8 (0x01 TCP, 0x02 UDP), port u16 LE, hostname UTF-8 to end |
+| 0x02 | DATA | opaque bytes to end |
+| 0x03 | CONTINUE | buffer remaining u32 LE |
+| 0x04 | CLOSE | reason u8 |
+| 0x05 | INFO | major u8, minor u8, extension entries to end |
+
+Stream id 0 is the handshake stream. INFO always travels on stream 0.
+
+Close reasons used here: 0x02 voluntary, 0x04 incompatible extensions, 0x41
+invalid info, 0x42 unreachable, 0x48 blocked, 0x49 throttled, 0xc0 bad
+credentials, 0xc1 bad signature, 0xc2 auth required. Unknown reason bytes are
+preserved verbatim.
+
+## 4. Extension entries
+
+INFO carries a sequence of extension entries:
+
+    id     u8
+    length u32 little endian
+    data   length bytes
+
+An entry with an unknown id is ignored by both sides. This is how stock peers
+survive a Menura INFO, and how future extensions stay additive.
+
+## 5. Extension registry
+
+| Id | Name | Direction | Meaning |
+| --- | --- | --- | --- |
+| 0x01 | UDP | both | UDP streams are supported |
+| 0x02 | PASSWORD | both | password auth; server metadata byte 1 = required, client metadata = `len u8, username, password` |
+| 0x03 | KEY | both | key auth; server metadata = `required u8, algorithms u8, challenge` |
+| 0x04 | MOTD | server | UTF-8 message of the day |
+| 0x05 | STREAM_OPEN | server | server confirms stream open with CONTINUE |
+| 0x40 | RACING | both | connection racing accepted |
+| 0x41 | PICKING | both | RTT based channel picking accepted |
+| 0x42 | PRIORITY | both | priority lanes accepted |
+| 0x43 | RESUME | both | resume accepted; client metadata = 16 byte token |
+| 0x44 | METERING | both | counters exported |
+| 0x45 | DIAG | both | JSON-lines diagnostics exported |
+| 0x46 | BATCH | both | batch envelope accepted |
+| 0x47 | FLOW | both | WINDOW_UPDATE credit accepted |
+
+Ids 0x06 to 0x3f stay clear for future stock revisions. Menura owns 0x40 to
+0x4f. Any id outside the table is ignored.
+
+## 6. Negotiation
+
+1. Server sends INFO first, immediately after the upgrade, before reading
+   anything. It lists the extensions it offers.
+2. Client reads INFO, intersects the server set with its own, and records the
+   result. It sends its own INFO listing only extensions it wants active.
+3. Effective set = server offer ∩ client wish. Nothing outside the effective
+   set may appear on the wire in either direction.
+4. Version = min(server, client) per component. Clients and servers here speak
+   2.1 and accept 2.0 from stock relays.
+5. If the client requires an extension that the intersection lacks, it closes
+   with reason 0x04 incompatible extensions and falls back to a stock relay or
+   a stock connection.
+
+A mandatory extension is a per-connection policy decision by the caller. The
+core API exposes `negotiate(server_info, client_wish, required)`, which returns
+the effective set or an incompatibility error. Required is empty everywhere in
+this repository by default, so any stock relay works.
+
+Fallback is silent and byte-clean: if the effective set is empty, no Menura
+packet type, no batch envelope and no credit packet is ever emitted.
+
+## 7. Menura packet types
+
+All use the same 5 byte header. Ids start at 0x06.
+
+### 0x06 WINDOW_UPDATE
+
+    stream u32, credit u32 little endian
+
+Adds byte credit to a stream. Only after FLOW is negotiated.
+
+### 0x07 RESUME
+
+    stream u32 = 0 (unused)
+    then N times 20 bytes:
+      stream      u32
+      recv_offset u64 little endian
+      send_offset u64 little endian
+
+Sent by the client immediately after reconnecting and re-sending INFO with the
+same token. Offsets are informational in v1: the server keeps its own counts and
+uses the ids to decide which upstream sockets to keep.
+
+### 0x08 PING
+
+    stream u32 = 0, nonce u64 little endian
+
+Sent by either side to sample round trip time. Used by channel picking.
+
+### 0x09 PONG
+
+    stream u32 = 0, nonce u64 little endian
+
+Echo of the nonce.
+
+### 0x0a PRIORITY
+
+    stream u32, class u8 (0 navigation, 1 script, 2 image, 3 other)
+
+Declares the lane of a stream. Unknown class bytes map to 3.
+
+## 8. Batch envelope
+
+Active only when BATCH is in the effective set. A WebSocket binary message then
+contains one or more packets:
+
+    repeated: length u32 little endian, packet bytes
+
+An empty message is invalid. A message whose lengths do not land exactly on the
+end is invalid and closes the connection. The sender may coalesce up to 64
+packets per message. Order inside a message is preserved, so HEADERS-like
+ordering guarantees survive coalescing.
+
+A receiver that has not negotiated BATCH treats the message as a single packet.
+Batching is therefore invisible to stock peers and must never be used with them.
+
+## 9. Flow control
+
+Active only when FLOW is in the effective set. Each stream starts with byte
+credit equal to the server's configured window, sent as a WINDOW_UPDATE right
+after the CONTINUE that opens the stream. Stock CONTINUE still reports packet
+buffer space and stays meaningful for stock peers.
+
+Rules:
+
+- A sender must not emit more DATA bytes on a stream than its outstanding
+  credit.
+- A receiver that consumed n bytes sends WINDOW_UPDATE with credit n.
+- Credit is saturating: it never wraps.
+- Streams never share credit. A fast stream cannot spend a slow stream's
+  window.
+
+## 10. Resume
+
+Active only when RESUME is in the effective set.
+
+The client generates a 16 byte token per session and sends it as the metadata of
+extension 0x43 in its INFO. The server keys its session registry on that token.
+
+Lifecycle:
+
+1. Client sends INFO with token, server registers the session.
+2. Streams open normally.
+3. The WebSocket dies. The server keeps the session and every upstream socket
+   alive for the resume TTL (default 30 seconds).
+4. Client reconnects, offers the same token, sends INFO, then RESUME with the
+   live stream ids and its offsets.
+5. Server re-attaches: streams listed in RESUME stay, streams the server still
+   holds but RESUME does not list are closed, streams listed but unknown get
+   CLOSE 0x42 unreachable.
+6. No RESUME arrives within the TTL: every stream is closed and the session is
+   dropped from the registry.
+
+Security rules: the token is a bearer secret for the session. It is never
+logged. A token that is not exactly 16 bytes is ignored, which downgrades that
+connection to non resumable. Clients must regenerate tokens per session and per
+credential.
+
+## 11. Priority lanes
+
+Four lanes, strict priority, lower class first: navigation, script, image,
+other. A writer drains the highest class that has work at the moment of the
+write, and coalesces within the batch window. Strict priority is only safe
+because flow control bounds a stream's outstanding bytes, so a chatty stream
+cannot hold the socket forever.
+
+Lane assignment is per stream, default 3. Unassigned or unknown streams go to
+lane 3.
+
+## 12. Metering and diagnostics
+
+METERING exposes per channel bytes in, bytes out, RTT samples, last RTT in
+microseconds, and resume count. DIAG exposes the same data plus per stream
+counters as JSON lines, one object per line:
+
+    {"kind":"channel","id":0,"bytes_in":123,"bytes_out":456,"rtt_samples":4,"rtt_micros":900,"resumes":0}
+
+Field names are stable. New fields may be added, existing fields may not change
+meaning.
+
+## 13. Security
+
+- Auth is enforced before any stream opens. With a password configured, a client
+  that does not present extension 0x02 gets CLOSE 0xc2, and a wrong secret gets
+  CLOSE 0xc0. Comparison is constant time over the password bytes.
+- Key auth (0x03) is specified but not implemented in this version. Servers
+  advertise it only when they can verify it.
+- Menura never terminates TLS to destinations. The encrypted bytes stay
+  encrypted end to end; the relay only sees ciphertext and the destination
+  hostname.
+- Resume tokens are bearer secrets. They are not logged, not echoed in INFO, and
+  not written to diagnostics.
+- A server must not enable an extension it did not advertise, and must not
+  accept an extension the client did not list. Extensions that arrive when not
+  negotiated are a protocol error.
+
+## 14. Not in this version
+
+UDP beyond stock WISP, tunnel compression, server side TLS termination,
+multipath upstreams, key auth verification, and per stream offset trimming on
+resume.
