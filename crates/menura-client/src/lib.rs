@@ -76,21 +76,24 @@ struct Inner {
 }
 
 impl Inner {
-    fn emit(&mut self, channel: u8, packet: Vec<u8>) {
+    /// Returns false when the packet did not reach a socket, so a caller that
+    /// counts bytes only counts bytes that are actually on the wire.
+    fn emit(&mut self, channel: u8, packet: Vec<u8>) -> bool {
         let Some(entry) = self.channels.get(channel as usize) else {
-            return;
+            return false;
         };
         if !entry.open {
-            return;
+            return false;
         }
         let payload = if entry.negotiated.has(MenuraExt::Batch) {
             encode_batch(&[packet])
         } else {
             packet
         };
-        if let Some(socket) = entry.socket.as_ref() {
-            let _ = socket.send_with_u8_array(&payload);
-        }
+        entry
+            .socket
+            .as_ref()
+            .is_some_and(|socket| socket.send_with_u8_array(&payload).is_ok())
     }
 
     fn notify(&mut self, json: String) {
@@ -233,7 +236,11 @@ impl MenuraClient {
             hostname: &host,
         }
         .encode();
-        inner.emit(channel, packet);
+        // A CONNECT that never reached a socket must not leave a stream slot
+        // behind: nothing would ever answer it and the id would leak.
+        if !inner.emit(channel, packet) {
+            return 0;
+        }
         inner.pool.bind(&origin, channel);
         inner.streams.insert(
             id,
@@ -302,7 +309,9 @@ impl MenuraClient {
             payload: data,
         }
         .encode();
-        inner.emit(channel, packet);
+        if !inner.emit(channel, packet) {
+            return false;
+        }
         if let Some(slot) = inner.streams.get_mut(&stream) {
             slot.out.extend(data.iter().copied());
             slot.sent += data.len() as u64;
