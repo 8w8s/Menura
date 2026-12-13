@@ -1,0 +1,12 @@
+[package]
+name = "menura-core"
+version = "0.1.0"
+description = "WISP 2.1 wire codec, stream state and extension registry"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
