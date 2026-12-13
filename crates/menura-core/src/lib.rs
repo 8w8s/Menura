@@ -3,6 +3,7 @@
 mod codec;
 mod ext;
 mod frame;
+mod policy;
 mod pool;
 
 pub use codec::{
@@ -22,4 +23,5 @@ pub use frame::{
     decode_batch, encode_batch, ExtPacket, Priority, ResumeEntry, TYPE_PING, TYPE_PONG,
     TYPE_PRIORITY, TYPE_RESUME, TYPE_WINDOW_UPDATE,
 };
+pub use policy::{is_public, Net, Policy};
 pub use pool::{Channel, Pool, DEFAULT_CHANNELS, MAX_CHANNELS};
