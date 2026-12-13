@@ -106,6 +106,58 @@ To measure the difference the client has to keep a window in flight, which is wh
 a browser does and what this harness does not do. That is the next measurement to
 build, not a claim to make now.
 
+## Fetching real sites, WISP against Menura
+
+`menura-bench --fetch` starts one relay on one port and fetches the same three
+plain HTTP hosts through it twice: once with the stock subprotocol only, once with
+every extension negotiated (`wisp,wisp+menura`). Same relay process, same port,
+same upstream socket path, 7 fetches per host per mode. TTFB is measured from the
+CONNECT to the first body byte, total to the last. A host that never answers is
+counted as not ok and left out of the percentiles.
+
+Clean loopback, real internet behind it:
+
+| Mode | Host | Bytes | TTFB p50 ms | Total p50 ms | ok |
+| --- | --- | --- | --- | --- | --- |
+| wisp | example.com | 888 | 9.1 | 10.4 | 7/7 |
+| wisp | info.cern.ch | 878 | 176.4 | 176.4 | 7/7 |
+| wisp | httpforever.com | 12939 | 92.6 | 93.1 | 7/7 |
+| menura | example.com | 888 | 9.7 | 10.3 | 7/7 |
+| menura | info.cern.ch | 878 | 176.7 | 176.7 | 7/7 |
+| menura | httpforever.com | 12939 | 96.4 | 96.9 | 7/7 |
+
+The same run with `tc netem delay 20ms loss 0.5%` on loopback:
+
+| Mode | Host | Bytes | TTFB p50 ms | Total p50 ms | ok |
+| --- | --- | --- | --- | --- | --- |
+| wisp | example.com | 888 | 48.1 | 48.4 | 7/7 |
+| wisp | info.cern.ch | 878 | 216.4 | 216.4 | 7/7 |
+| wisp | httpforever.com | 12939 | 144.0 | 144.2 | 7/7 |
+| menura | example.com | 888 | 48.5 | 49.0 | 7/7 |
+| menura | info.cern.ch | 878 | 216.3 | 216.4 | 7/7 |
+| menura | httpforever.com | 12939 | 134.8 | 135.0 | 7/7 |
+
+The gaps are inside the noise, and they should be. A page fetch is one small
+request and one small response: the clock is the origin's round trip, the extension
+set has nothing to accelerate, and the relay is not the bottleneck at 888 bytes.
+The 40 ms added by netem shows up almost exactly in TTFB, which is the sanity check
+that the harness measures what it claims. What the extensions buy is on the other
+axis, bulk bytes and loss recovery, and that is the relay and soak tables above.
+
+The honest part is the run to run spread. A second run on the same qdisc, same
+hosts, same repeats gave wisp `example.com` 49.9 ms and `httpforever.com` 7139.8
+ms, and menura `example.com` 725.3 ms and `httpforever.com` 136.0 ms. Single small
+transfers at half a percent loss are a coin flip won or lost by whether a segment
+gets dropped, and a retransmit timeout costs hundreds of ms to seconds, not the
+tens of ms the modes differ by. Three hosts and seven repeats is enough to prove
+the plumbing works in both modes and not enough to rank them on this workload.
+
+Environment note: neverssl.com was dropped from the list. Through the relay, 4 of
+7 fetches hit the relay's 15 s upstream connect timeout while a plain shell
+`connect` to the same host answered, so it measures name resolution and middlebox
+luck rather than the transport. The harness reports such a host as not ok, which is
+the behaviour the previous section's timeout logic exists for.
+
 ## Soak
 
     soak: 180s, rss start 4520 KiB
@@ -159,6 +211,8 @@ it.
 - No browser page, no service worker. The wasm client is measured by its Rust
   logic and by the node end to end run in `tools/e2e.sh`, not by a page load.
 - No windowed client at high RTT, so flow control's benefit is unproven, as above.
+- No windowed client. The fetch bench sends one request at a time, so it cannot show
+  what flow credit buys a page with many parallel subresources.
 - No product relay and no product page load. `tools/jsclient.cjs` is a stand-in
   written from the spec, not the JavaScript the host products ship today.
 - No TLS, no mobile, no loss beyond the single netem run.

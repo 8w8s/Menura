@@ -10,14 +10,15 @@ sides negotiated it.
 Four crates, one shared codec:
 
 - `crates/menura-core` - packet codec, extension registry, negotiation, flow
-  credit, channel pool with RTT picking, metering. Pure bytes in, pure bytes out,
+  credit, channel pool with RTT picking. Pure bytes in, pure bytes out,
   no runtime, no allocator surprises.
 - `crates/menura-client` - wasm32 client for a browser service worker. Channel
   pool, racing, batching, flow credit, resume, JSON events.
 - `crates/menura-server` - tokio relay. Stock v1 and v2 clients plus Menura
   clients, password and Ed25519 key auth, priority lanes, resume with byte
   replay and upstream acks, flow credit, bounded per connection buffers.
-- `crates/menura-bench` - codec, batch, relay throughput, latency and soak
+- `crates/menura-bench` - codec, batch, relay throughput, latency, soak, and a
+  site fetch comparison of stock WISP against the full extension set
   measurements.
 
 Extension set and packet formats: [spec.md](spec.md). Numbers and method:
@@ -29,6 +30,11 @@ Extension set and packet formats: [spec.md](spec.md). Numbers and method:
     cargo clippy --all-targets -- -D warnings
     cargo test --workspace
     cargo check -p menura-core -p menura-client --target wasm32-unknown-unknown
+
+Benchmarks, all of them or just the site fetch comparison:
+
+    cargo run -p menura-bench --release
+    cargo run -p menura-bench --release -- --fetch
 
 The wasm leg covers core and client only; the server is native by design.
 
@@ -120,10 +126,11 @@ socket are all real; only the page and the service worker are absent.
 | Server, password and key auth, stock interop, resume, replay, upstream acks, stream id reuse | done, 13 integration tests, 6 unit |
 | Channel pool, racing, RTT picking | done and tested in core |
 | Batching, flow credit, priority lanes | done, covered by server tests and the e2e run |
-| Metering, JSON-lines diag | done in core |
+| Metering, JSON-lines diag | ids negotiated, no counters shipped |
 | wasm client | builds, driven end to end from node, resumes mid transfer with no byte loss |
 | Benchmarks | codec, batch, throughput, latency, 180 s soak, see benchmarks.md |
 | Comparison against a JavaScript client | done against a stock node client, see benchmarks.md |
+| Site fetch comparison, WISP against Menura | done through one relay, three hosts, see benchmarks.md |
 | Comparison against the host product's relay | not run, needs that relay and a page |
 | Integration branches for the host products | not prepared, the client API above is the surface |
 

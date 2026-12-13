@@ -80,8 +80,8 @@ survive a Menura INFO, and how future extensions stay additive.
 | 0x41 | PICKING | both | RTT based channel picking accepted |
 | 0x42 | PRIORITY | both | priority lanes accepted |
 | 0x43 | RESUME | both | resume accepted; client metadata = 16 byte token |
-| 0x44 | METERING | both | counters exported |
-| 0x45 | DIAG | both | JSON-lines diagnostics exported |
+| 0x44 | METERING | both | reserved, no payload defined |
+| 0x45 | DIAG | both | reserved, no payload defined |
 | 0x46 | BATCH | both | batch envelope accepted |
 | 0x47 | FLOW | both | WINDOW_UPDATE credit accepted |
 
@@ -271,6 +271,10 @@ lane 3.
 
 ## 12. Metering and diagnostics
 
+Reserved. 0.1.0-alpha negotiates both ids and sends nothing behind them. The
+shape below is the intended design, kept here so a later version can implement it
+without a new round of negotiation.
+
 METERING exposes per channel bytes in, bytes out, RTT samples, last RTT in
 microseconds, and resume count. DIAG exposes the same data plus per stream
 counters as JSON lines, one object per line:
@@ -295,7 +299,7 @@ meaning.
   encrypted end to end; the relay only sees ciphertext and the destination
   hostname.
 - Resume tokens are bearer secrets. They are not logged, not echoed in INFO, and
-  not written to diagnostics.
+  not written to diagnostics output.
 - A server must not enable an extension it did not advertise, and must not
   accept an extension the client did not list. Extensions that arrive when not
   negotiated are a protocol error.
