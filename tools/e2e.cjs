@@ -34,6 +34,14 @@ async function main() {
   // No token argument on purpose: the client has to mint its own, otherwise
   // resume silently degrades to a single connection.
   const client = new MenuraClient(['ws://127.0.0.1:8099/', 'ws://127.0.0.1:8099/']);
+  // No channel is open yet, so a CONNECT cannot reach the relay. open_stream has
+  // to refuse instead of leaving a stream slot nothing will ever answer.
+  if (client.open_stream('127.0.0.1', echoPort, 1) !== 0) {
+    throw new Error('open_stream accepted a stream with no open channel');
+  }
+  if (JSON.parse(client.stats()).streams !== 0) {
+    throw new Error('a refused stream was still tracked');
+  }
   let stream = 0;
   let received = 0;
   let callbacks = 0;

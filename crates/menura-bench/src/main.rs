@@ -65,7 +65,6 @@ async fn relay() -> u16 {
     let port = listener.local_addr().expect("addr").port();
     let mut config = Config::test_default();
     config.password = None;
-    config.batch_ms = 0;
     tokio::spawn(menura_server::run(listener, config));
     port
 }
@@ -167,11 +166,20 @@ struct ModeResult {
     p99_micros: u128,
 }
 
-// Reads until the wanted number of payload bytes arrived, and replenishes
+// Reads until the cumulative payload count reaches the target, and replenishes
 // flow credit for what it consumed when the flow extension is active.
-async fn pump_back(ws: &mut Client, need: usize, batched: bool, flow: bool) -> usize {
-    let mut seen = 0usize;
-    while seen < need {
+//
+// Cumulative, not per call: a batched frame can carry the tail of the previous
+// round trip, and counting that as progress for the current one lets the sender
+// run ahead of its own echo. That over-counts throughput on high latency links.
+async fn pump_back(
+    ws: &mut Client,
+    received: &mut usize,
+    target: usize,
+    batched: bool,
+    flow: bool,
+) {
+    while *received < target {
         let frame = next_binary(ws).await;
         let packets: Vec<&[u8]> = if batched {
             decode_batch(&frame).unwrap_or_default()
@@ -184,7 +192,7 @@ async fn pump_back(ws: &mut Client, need: usize, batched: bool, flow: bool) -> u
                 bytes += payload.len();
             }
         }
-        seen += bytes;
+        *received += bytes;
         if flow && bytes > 0 {
             let update = ExtPacket::WindowUpdate {
                 stream: StreamId(1),
@@ -199,7 +207,6 @@ async fn pump_back(ws: &mut Client, need: usize, batched: bool, flow: bool) -> u
             ws.send(Message::Binary(out)).await.expect("window update");
         }
     }
-    seen
 }
 
 async fn throughput(mode: &'static str, protocols: &str, menura: MenuraExtensions) -> ModeResult {
@@ -248,6 +255,7 @@ async fn throughput(mode: &'static str, protocols: &str, menura: MenuraExtension
         * 1024
         * 1024;
 
+    let mut received = 0usize;
     for _ in 0..8 {
         let payload = Packet::Data {
             stream: StreamId(1),
@@ -261,8 +269,14 @@ async fn throughput(mode: &'static str, protocols: &str, menura: MenuraExtension
         };
         ws.send(Message::Binary(frame)).await.expect("send");
     }
-    let _ = pump_back(&mut ws, 8 * chunk.len(), batched, flow).await;
+    pump_back(&mut ws, &mut received, 8 * chunk.len(), batched, flow).await;
 
+    // Absolute target, independent of what the warm up already delivered.
+    // Deriving it from `sent` made the warm up's 128 KiB of in flight bytes
+    // count as progress for the first chunks, so the measured loop ran with
+    // eight chunks in flight and reported pipelined throughput as if it were
+    // round trip throughput.
+    let mut want = received;
     let start = Instant::now();
     let mut sent = 0usize;
     while sent < total_bytes {
@@ -278,12 +292,14 @@ async fn throughput(mode: &'static str, protocols: &str, menura: MenuraExtension
         };
         ws.send(Message::Binary(frame)).await.expect("send");
         sent += chunk.len();
-        let _ = pump_back(&mut ws, chunk.len(), batched, flow).await;
+        want += chunk.len();
+        pump_back(&mut ws, &mut received, want, batched, flow).await;
     }
     let wall = start.elapsed();
     let mb_per_second = (sent * 2) as f64 / (1024.0 * 1024.0) / wall.as_secs_f64();
 
     let small = vec![0x24u8; 4096];
+    let mut want = received;
     let mut samples = Vec::with_capacity(200);
     for _ in 0..200 {
         let payload = Packet::Data {
@@ -298,7 +314,8 @@ async fn throughput(mode: &'static str, protocols: &str, menura: MenuraExtension
         };
         let tick = Instant::now();
         ws.send(Message::Binary(frame)).await.expect("send");
-        let _ = pump_back(&mut ws, small.len(), batched, flow).await;
+        want += small.len();
+        pump_back(&mut ws, &mut received, want, batched, flow).await;
         samples.push(tick.elapsed().as_micros());
     }
     samples.sort_unstable();
@@ -348,6 +365,8 @@ async fn soak(seconds: u64) {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let rss_start = rss_kib();
     let mut total = 0u64;
+    let mut received = 0usize;
+    let mut want = 0usize;
     let mut next_report = Instant::now() + Duration::from_secs(10);
     println!("soak: {seconds}s, rss start {rss_start} KiB");
     while Instant::now() < deadline {
@@ -359,7 +378,8 @@ async fn soak(seconds: u64) {
         ws.send(Message::Binary(encode_batch(&[payload])))
             .await
             .expect("send");
-        let _ = pump_back(&mut ws, chunk.len(), true, true).await;
+        want += chunk.len();
+        pump_back(&mut ws, &mut received, want, true, true).await;
         total += (chunk.len() * 2) as u64;
         if Instant::now() >= next_report {
             println!(
