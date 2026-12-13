@@ -3,8 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use menura_core::Policy;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
+pub mod metrics;
 pub mod session;
 pub mod stream;
 
@@ -45,11 +48,24 @@ pub struct Config {
     pub max_streams: usize,
     pub resume_ttl: Duration,
     pub menura: bool,
+    /// Where an upstream connection is allowed to go. Public unicast by default.
+    pub egress: Policy,
+    /// Metrics listener. Off when empty.
+    pub metrics: Option<String>,
+    /// How long a client may sit around without finishing the handshake.
+    pub handshake_timeout: Duration,
+    /// Largest websocket message accepted from a client.
+    pub max_frame_bytes: usize,
 }
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let get = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
+        let egress = if get("MENURA_EGRESS_OPEN").is_some() {
+            Policy::allow_all()
+        } else {
+            Policy::parse(get("MENURA_EGRESS_ALLOW").as_deref().unwrap_or_default())?
+        };
         Ok(Self {
             listen: get("MENURA_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".to_owned()),
             username: get("MENURA_USERNAME").unwrap_or_else(|| "menura".to_owned()),
@@ -71,6 +87,16 @@ impl Config {
                     .unwrap_or(30),
             ),
             menura: get("MENURA_DISABLE_EXTENSIONS").is_none(),
+            egress,
+            metrics: get("MENURA_METRICS_ADDR"),
+            handshake_timeout: Duration::from_secs(
+                get("MENURA_HANDSHAKE_TIMEOUT_SECS")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(10),
+            ),
+            max_frame_bytes: get("MENURA_MAX_FRAME_BYTES")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(8 * 1024 * 1024),
         })
     }
 
@@ -86,22 +112,75 @@ impl Config {
             max_streams: 16,
             resume_ttl: Duration::from_secs(10),
             menura: true,
+            // A test relay talks to a loopback echo, so loopback is the one
+            // range it is allowed to reach.
+            egress: Policy::parse("127.0.0.1/32,::1/128").expect("loopback allowlist"),
+            metrics: None,
+            handshake_timeout: Duration::from_secs(10),
+            max_frame_bytes: 8 * 1024 * 1024,
         }
     }
 }
 
 pub async fn run(listener: TcpListener, config: Config) -> std::io::Result<()> {
     let registry = Arc::new(session::Registry::default());
+    let stats = Arc::new(metrics::Stats::new());
+    let (_stop, stop) = watch::channel(false);
+    run_with(listener, config, registry, stats, stop).await
+}
+
+/// The accept loop with its dependencies handed in, so a test, a benchmark or a
+/// supervisor can own the registry, the counters and the stop switch.
+///
+/// On a stop signal the relay stops accepting, tells every live connection to
+/// finish what is in flight, and waits up to five seconds for them to leave.
+/// That is a drain, not a handover: an upstream socket cannot outlive the
+/// process that owns it, so a stream that is mid transfer still ends here.
+pub async fn run_with(
+    listener: TcpListener,
+    config: Config,
+    registry: Arc<session::Registry>,
+    stats: Arc<metrics::Stats>,
+    mut stop: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    if let Some(addr) = &config.metrics {
+        let metrics_listener = TcpListener::bind(addr).await?;
+        let stats = stats.clone();
+        tokio::spawn(metrics::serve(metrics_listener, stats));
+    }
+    let (session_stop, _) = watch::channel(false);
+    let session_stop = Arc::new(session_stop);
     loop {
-        let (socket, peer) = listener.accept().await?;
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = stop.changed() => break,
+        };
+        let (socket, peer) = accepted?;
+        metrics::Stats::add(&stats.connections_total, 1);
+        metrics::Stats::add(&stats.connections_active, 1);
         let config = config.clone();
         let registry = registry.clone();
+        let stats_session = stats.clone();
+        let stats_done = stats.clone();
+        let stop = session_stop.subscribe();
         tokio::spawn(async move {
-            if let Err(error) = session::serve(socket, config, registry).await {
+            if let Err(error) = session::serve(socket, config, registry, stats_session, stop).await
+            {
                 eprintln!("session {peer} ended: {error}");
             }
+            stats_done
+                .connections_active
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
+    let _ = session_stop.send(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while metrics::Stats::get(&stats.connections_active) > 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -129,5 +208,14 @@ mod tests {
         );
         assert!(client_key_from(Some("not-hex")).is_err());
         assert!(client_key_from(Some(&"ab".repeat(31))).is_err());
+    }
+
+    #[test]
+    fn a_test_relay_may_only_reach_loopback() {
+        let config = super::Config::test_default();
+        assert!(config.egress.permits("127.0.0.1".parse().expect("v4")));
+        assert!(!config
+            .egress
+            .permits("169.254.169.254".parse().expect("v4")));
     }
 }
