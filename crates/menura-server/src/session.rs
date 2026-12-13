@@ -448,6 +448,14 @@ pub async fn serve(
     if answer_plain_probe(&mut socket).await? {
         return Ok(());
     }
+    if Stats::get(&stats.connections_active) > config.max_connections {
+        Stats::add(&stats.refused, 1);
+        let _ = socket
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await;
+        let _ = socket.shutdown().await;
+        return Ok(());
+    }
     let max_frame_bytes = config.max_frame_bytes;
     let limits = Some(WebSocketConfig {
         max_message_size: Some(max_frame_bytes),
@@ -457,9 +465,20 @@ pub async fn serve(
     let offered = Arc::new(std::sync::Mutex::new(String::new()));
     let capture = offered.clone();
     let menura_enabled = config.menura;
+    let path = config.path.clone();
+    let refused = stats.clone();
     let ws = accept_hdr_async_with_config(
         socket,
         move |request: &Request, mut response: Response| {
+            if let Some(expected) = &path {
+                if request.uri().path() != expected.as_str() {
+                    Stats::add(&refused.refused, 1);
+                    return Err(Response::builder()
+                        .status(401u16)
+                        .body(Some("wrong path\n".to_owned()))
+                        .expect("static 401"));
+                }
+            }
             let mut text = String::new();
             if let Some(header) = request.headers().get("sec-websocket-protocol") {
                 text = header.to_str().unwrap_or_default().to_owned();

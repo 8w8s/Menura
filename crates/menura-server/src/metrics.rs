@@ -28,6 +28,8 @@ pub struct Stats {
     pub early_streams: AtomicU64,
     pub rejects_auth: AtomicU64,
     pub blocked: AtomicU64,
+    /// Handshakes refused by the connection cap or a wrong path.
+    pub refused: AtomicU64,
 }
 
 impl Default for Stats {
@@ -49,6 +51,7 @@ impl Stats {
             early_streams: AtomicU64::new(0),
             rejects_auth: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
         }
     }
 
@@ -125,6 +128,12 @@ impl Stats {
             "Connections refused by password or key auth",
             "counter",
             Self::get(&self.rejects_auth),
+        );
+        line(
+            "menura_refused",
+            "Handshakes refused by the connection cap or a wrong path",
+            "counter",
+            Self::get(&self.refused),
         );
         line(
             "menura_egress_blocks",

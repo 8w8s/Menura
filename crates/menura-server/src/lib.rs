@@ -36,6 +36,23 @@ fn client_key_from(value: Option<&str>) -> Result<Option<[u8; 32]>, String> {
     }
 }
 
+/// Normalises the optional path a websocket upgrade has to arrive on.
+///
+/// Engine clients cannot send auth metadata, so the path is the one credential a
+/// browser can carry: hand out the whole URL and refuse everything else.
+pub fn path_from(value: Option<&str>) -> Option<String> {
+    let text = value?.trim();
+    if text.is_empty() || text == "/" {
+        return None;
+    }
+    let text = text.trim_end_matches('/');
+    Some(if text.starts_with('/') {
+        text.to_owned()
+    } else {
+        format!("/{text}")
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: String,
@@ -56,6 +73,10 @@ pub struct Config {
     pub handshake_timeout: Duration,
     /// Largest websocket message accepted from a client.
     pub max_frame_bytes: usize,
+    /// When set, a websocket upgrade must arrive on exactly this path.
+    pub path: Option<String>,
+    /// Concurrent sessions the relay will hold open.
+    pub max_connections: u64,
 }
 
 impl Config {
@@ -97,6 +118,10 @@ impl Config {
             max_frame_bytes: get("MENURA_MAX_FRAME_BYTES")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(8 * 1024 * 1024),
+            path: path_from(get("MENURA_PATH").as_deref()),
+            max_connections: get("MENURA_MAX_CONNECTIONS")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(512),
         })
     }
 
@@ -118,6 +143,8 @@ impl Config {
             metrics: None,
             handshake_timeout: Duration::from_secs(10),
             max_frame_bytes: 8 * 1024 * 1024,
+            path: None,
+            max_connections: 512,
         }
     }
 }
@@ -208,6 +235,24 @@ mod tests {
         );
         assert!(client_key_from(Some("not-hex")).is_err());
         assert!(client_key_from(Some(&"ab".repeat(31))).is_err());
+    }
+
+    #[test]
+    fn the_path_secret_is_normalised_or_absent() {
+        use super::path_from;
+
+        assert_eq!(path_from(None), None);
+        assert_eq!(path_from(Some("   ")), None);
+        assert_eq!(path_from(Some("/")), None);
+        assert_eq!(path_from(Some("relay-abc")), Some("/relay-abc".to_owned()));
+        assert_eq!(
+            path_from(Some("/relay-abc/")),
+            Some("/relay-abc".to_owned())
+        );
+        assert_eq!(
+            path_from(Some(" /relay-abc ")),
+            Some("/relay-abc".to_owned())
+        );
     }
 
     #[test]
