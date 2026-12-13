@@ -5,7 +5,7 @@ relay server, and a benchmark harness. Stock WISP 2.1 on the wire, plus an
 optional extension set for speed and reliability that only appears when both
 sides negotiated it.
 
-Current version: `0.1.0-alpha` (tag `v0.1.0-alpha`).
+Current version: `0.1.1-alpha` (tag `v0.1.1-alpha`).
 
 ## Layout
 
@@ -99,6 +99,45 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
   to five seconds for the active connection count to reach zero. It cannot keep
   an upstream socket alive across a restart: resume covers a lost websocket, not
   a lost process.
+
+## Run it as a container
+
+`Dockerfile` builds the relay from the workspace, so the shipped binary matches
+`Cargo.lock`, and `docker-entrypoint.sh` maps a platform `PORT` onto
+`MENURA_LISTEN=0.0.0.0:$PORT`:
+
+    docker build -t menura-relay .
+    docker run --rm -p 8080:8080 \
+      -e MENURA_PATH=/your-path-secret \
+      -e MENURA_MAX_CONNECTIONS=128 \
+      menura-relay
+
+The image runs as uid 10001 and exposes 8080 (the websocket relay) and 9090
+(`GET /metrics`). There is no TLS in the image on purpose: a platform edge
+terminates TLS and forwards the `wss://` upgrade, which is what Render and
+Northflank do.
+
+Plain HTTP probes get an answer instead of a failed handshake: `GET /` and
+`GET /
+healthz` return 200 with `ok`, so a platform health check passes before
+any client connects. Anything else that is not an upgrade gets 404, and an
+upgrade on the wrong path (with `MENURA_PATH` set) gets 401.
+
+For a relay that is reachable from the internet, set `MENURA_PATH`. An engine
+client cannot send auth metadata, so the path is the one credential a browser
+can carry, and the whole URL has to be treated as the secret. Leave
+`MENURA_EGRESS_OPEN` unset: the deny by default policy already allows every
+public address, and the switch only removes the guard on loopback, private and
+CGNAT targets.
+
+### Pointing a client at it
+
+In the Xylene debug menu, set the WISP transport to `menura` and put the URL in
+"Menura server", for example `wss://relay.example.com/your-path-secret`. The
+mode comes from the offered subprotocol, not from the path: offering `wisp`
+alone gets a stock session, offering `wisp` and then `wisp+menura` gets the
+extension set. Clients offer `wisp` first on purpose, so a relay without Menura
+support still answers.
 
 ## End to end run
 

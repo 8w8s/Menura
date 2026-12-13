@@ -27,7 +27,6 @@ EXPOSE 8080 9090
 # only make the relay useless. Extensions stay on (do not set
 # MENURA_DISABLE_EXTENSIONS) so wisp+menura and 0x48 NATIVE negotiate.
 ENV MENURA_METRICS_ADDR=0.0.0.0:9090 \
-    MENURA_EGRESS_OPEN=1 \
     MENURA_MOTD="menura relay"
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
