@@ -37,6 +37,7 @@ Benchmarks, all of them or just the site fetch comparison:
 
     cargo run -p menura-bench --release
     cargo run -p menura-bench --release -- --fetch
+    cargo run -p menura-bench --release -- --images
 
 The wasm leg covers core and client only; the server is native by design.
 
@@ -133,6 +134,7 @@ socket are all real; only the page and the service worker are absent.
 | Benchmarks | codec, batch, throughput, latency, 180 s soak, see benchmarks.md |
 | Comparison against a JavaScript client | done against a stock node client, see benchmarks.md |
 | Site fetch comparison, WISP against Menura | done through one relay, three hosts, see benchmarks.md |
+| Gallery page, 48 images, 6 and 24 streams | done, median of 3 lossy runs, see benchmarks.md |
 | Comparison against the host product's relay | not run, needs that relay and a page |
 | Integration branches for the host products | not prepared, the client API above is the surface |
 

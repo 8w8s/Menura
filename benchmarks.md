@@ -158,6 +158,64 @@ Environment note: neverssl.com was dropped from the list. Through the relay, 4 o
 luck rather than the transport. The harness reports such a host as not ok, which is
 the behaviour the previous section's timeout logic exists for.
 
+## A gallery page, 48 images
+
+`menura-bench --images` serves a page with 48 images (8 to 103 KiB, 2.55 MiB in
+total) from a local origin, then pulls the page and every image through one relay
+with N streams in flight, the way a browser pulls a gallery. Both modes run the
+same client code, the same relay process and the same port. Every response is
+checked against its own Content-Length, so a truncated or doubled image fails the
+run; all runs below delivered 48/48.
+
+Public image hosts are not usable for this any more: every one probed (gnu.org,
+debian.org, apache.org, python.org, w3.org, kernel.org, wikimedia) answers a plain
+HTTP image request with a 301 to https, and the tunnel is a plain TCP door without
+TLS. The origin is local; the relay, the sockets, the stream machinery and the
+extensions are the real ones.
+
+Clean loopback, no delay, no loss:
+
+| Mode | Streams | Page ms | Wall ms | p50 object ms | ok |
+| --- | --- | --- | --- | --- | --- |
+| wisp | 6 | 0.4 | 12.9 | 1.6 | 48/48 |
+| menura | 6 | 0.3 | 12.9 | 1.2 | 48/48 |
+| wisp | 24 | 0.4 | 9.6 | 4.0 | 48/48 |
+| menura | 24 | 0.3 | 9.9 | 4.2 | 48/48 |
+
+`tc netem delay 20ms loss 0.5%` on loopback, 40 ms RTT, median of 3 runs, wall
+time to the last image:
+
+| Mode | Streams | Wall ms | p50 object ms |
+| --- | --- | --- | --- |
+| wisp | 6 | 1757 | 161 |
+| menura | 6 | 1736 | 161 |
+| wisp | 24 | 1731 | 727 |
+| menura | 24 | 997 | 322 |
+
+`tc netem delay 50ms loss 0.1%`, 100 ms RTT, median of 3 runs:
+
+| Mode | Streams | Wall ms | p50 object ms |
+| --- | --- | --- | --- |
+| wisp | 6 | 4056 | 501 |
+| menura | 6 | 4121 | 601 |
+| wisp | 24 | 3538 | 1650 |
+| menura | 24 | 2225 | 1075 |
+
+At six streams it is a tie within the spread: single runs swing from 1.2 to 2.7 s
+at 40 ms RTT, and the two modes trade places run to run. At 24 streams it is not a
+tie. Menura takes 997 ms against 1731 ms at 40 ms RTT, and 2225 ms against 3538 ms
+at 100 ms RTT, with all three runs in the same direction both times. On a clean
+loopback there is nothing to win, and the two modes are within a millisecond of
+each other.
+
+The mechanism the numbers fit is pacing. The relay holds 256 KiB per stream and
+lets the client hand credit back, so 24 streams share the link instead of dumping
+into it, while stock WISP floods all 24 at once and pays for the burst in
+retransmit timeouts (the p50 object column shows the queueing: 727 ms against
+322 ms). That is a hypothesis the numbers fit, not something this run isolates. A
+stock client that paces on its own would separate pacing from batching, and that
+client does not exist yet.
+
 ## Soak
 
     soak: 180s, rss start 4520 KiB
