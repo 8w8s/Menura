@@ -118,8 +118,7 @@ terminates TLS and forwards the `wss://` upgrade, which is what Render and
 Northflank do.
 
 Plain HTTP probes get an answer instead of a failed handshake: `GET /` and
-`GET /
-healthz` return 200 with `ok`, so a platform health check passes before
+`GET /healthz` return 200 with `ok`, so a platform health check passes before
 any client connects. Anything else that is not an upgrade gets 404, and an
 upgrade on the wrong path (with `MENURA_PATH` set) gets 401.
 

@@ -18,13 +18,13 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 USER menura
 
-# 8080: the Wisp/Menura websocket relay. 9090: GET /metrics, used as the
-# platform health check.
+# 8080: the Wisp/Menura websocket relay, the port a platform publishes.
+# 9090: GET /metrics, reachable only if the platform publishes it too.
 EXPOSE 8080 9090
 
-# An open relay is the honest default for a public wisp endpoint: the egress
-# policy is a connect-time filter, not a sandbox, so leaving it closed would
-# only make the relay useless. Extensions stay on (do not set
+# Egress stays deny by default: public targets are allowed, loopback, private
+# and CGNAT targets are not. MENURA_EGRESS_OPEN=1 drops that guard, so it is a
+# lab switch and not a public default. Extensions stay on (do not set
 # MENURA_DISABLE_EXTENSIONS) so wisp+menura and 0x48 NATIVE negotiate.
 ENV MENURA_METRICS_ADDR=0.0.0.0:9090 \
     MENURA_MOTD="menura relay"
