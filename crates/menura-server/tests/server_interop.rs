@@ -1,0 +1,403 @@
+//! Server gates: stock handshake, auth, Menura negotiation, echo, resume.
+
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use menura_core::{
+    client_extensions, decode, decode_batch, decode_ext_packet, password_metadata, CloseReason,
+    ExtPacket, MenuraExtensions, Packet, Priority, ServerInfo, StreamId, StreamType,
+};
+use menura_server::Config;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn echo_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => {
+                            if socket.write_all(&buffer[..read]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn menura_server(password: Option<&str>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let mut config = Config::test_default();
+    config.password = password.map(str::to_owned);
+    tokio::spawn(menura_server::run(listener, config));
+    port
+}
+
+async fn connect(port: u16, subprotocols: &str) -> Client {
+    let mut request = format!("ws://127.0.0.1:{port}/")
+        .into_client_request()
+        .expect("request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_str(subprotocols).expect("header"),
+    );
+    let (ws, _) = timeout(Duration::from_secs(5), connect_async(request))
+        .await
+        .expect("connect timeout")
+        .expect("connect");
+    ws
+}
+
+async fn next_frame(ws: &mut Client) -> Vec<u8> {
+    loop {
+        let message = timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("frame timeout")
+            .expect("frame")
+            .expect("frame ok");
+        if let Message::Binary(bytes) = message {
+            return bytes;
+        }
+    }
+}
+
+async fn send(ws: &mut Client, packet: Packet<'_>) {
+    ws.send(Message::Binary(packet.encode()))
+        .await
+        .expect("send");
+}
+
+async fn send_info(ws: &mut Client, menura: MenuraExtensions, password: Option<(&str, &str)>) {
+    let mut extensions = client_extensions(menura, false, None);
+    if let Some((user, pass)) = password {
+        let blob = password_metadata(user, pass);
+        let mut buffer = Vec::new();
+        menura_core::encode_extensions(
+            &[menura_core::Extension {
+                id: menura_core::EXT_PASSWORD,
+                metadata: &blob,
+            }],
+            &mut buffer,
+        );
+        extensions.extend_from_slice(&buffer);
+    }
+    let packet = Packet::Info {
+        major: 2,
+        minor: 1,
+        extensions: &extensions,
+    };
+    send(ws, packet).await;
+}
+
+#[tokio::test]
+async fn stock_client_handshake_and_echo() {
+    let echo = echo_server().await;
+    let port = menura_server(Some("secret")).await;
+    let mut ws = connect(port, "wisp").await;
+
+    let info = next_frame(&mut ws).await;
+    let Packet::Info {
+        major,
+        minor,
+        extensions,
+    } = decode(&info).expect("info")
+    else {
+        panic!("expected info");
+    };
+    assert_eq!((major, minor), (2, 1));
+    let parsed = ServerInfo::parse(major, minor, extensions).expect("parse");
+    assert!(
+        parsed.menura.is_empty(),
+        "stock client sees no Menura extension"
+    );
+    assert_eq!(parsed.motd, Some("menura test relay"));
+    assert!(parsed.password.expect("password extension").required);
+
+    send_info(
+        &mut ws,
+        MenuraExtensions::none(),
+        Some(("menura", "secret")),
+    )
+    .await;
+    let continue_zero = next_frame(&mut ws).await;
+    assert_eq!(
+        decode(&continue_zero).expect("continue"),
+        Packet::Continue {
+            stream: StreamId::HANDSHAKE,
+            buffer_remaining: 64
+        }
+    );
+
+    send(
+        &mut ws,
+        Packet::Connect {
+            stream: StreamId(1),
+            kind: StreamType::Tcp,
+            port: echo,
+            hostname: "127.0.0.1",
+        },
+    )
+    .await;
+    let opened = next_frame(&mut ws).await;
+    assert_eq!(
+        decode(&opened).expect("continue"),
+        Packet::Continue {
+            stream: StreamId(1),
+            buffer_remaining: 64
+        }
+    );
+
+    send(
+        &mut ws,
+        Packet::Data {
+            stream: StreamId(1),
+            payload: b"hello menura",
+        },
+    )
+    .await;
+    let echoed = next_frame(&mut ws).await;
+    match decode(&echoed).expect("data") {
+        Packet::Data { stream, payload } => {
+            assert_eq!(stream, StreamId(1));
+            assert_eq!(payload, b"hello menura");
+        }
+        other => panic!("expected data, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn missing_credentials_are_refused() {
+    let port = menura_server(Some("secret")).await;
+    let mut ws = connect(port, "wisp").await;
+    let _ = next_frame(&mut ws).await;
+    send_info(&mut ws, MenuraExtensions::none(), None).await;
+    let refusal = next_frame(&mut ws).await;
+    assert_eq!(
+        decode(&refusal).expect("close"),
+        Packet::Close {
+            stream: StreamId::HANDSHAKE,
+            reason: CloseReason::AuthRequired
+        }
+    );
+}
+
+#[tokio::test]
+async fn wrong_password_is_refused() {
+    let port = menura_server(Some("secret")).await;
+    let mut ws = connect(port, "wisp").await;
+    let _ = next_frame(&mut ws).await;
+    send_info(&mut ws, MenuraExtensions::none(), Some(("menura", "nope"))).await;
+    let refusal = next_frame(&mut ws).await;
+    assert_eq!(
+        decode(&refusal).expect("close"),
+        Packet::Close {
+            stream: StreamId::HANDSHAKE,
+            reason: CloseReason::AuthBadCredentials
+        }
+    );
+}
+
+#[tokio::test]
+async fn menura_client_negotiates_batching_and_flow() {
+    let echo = echo_server().await;
+    let port = menura_server(Some("secret")).await;
+    let mut ws = connect(port, "wisp,wisp+menura").await;
+
+    let info = next_frame(&mut ws).await;
+    let Packet::Info {
+        major,
+        minor,
+        extensions,
+    } = decode(&info).expect("info")
+    else {
+        panic!("expected info");
+    };
+    let parsed = ServerInfo::parse(major, minor, extensions).expect("parse");
+    assert_eq!(
+        parsed.menura,
+        MenuraExtensions::all(),
+        "menura offer is advertised"
+    );
+
+    send_info(&mut ws, MenuraExtensions::all(), Some(("menura", "secret"))).await;
+    let continue_zero = next_frame(&mut ws).await;
+    let handshake = decode_batch(&continue_zero).expect("batch envelope");
+    assert!(matches!(decode(handshake[0]), Ok(Packet::Continue { .. })));
+
+    let connect_bytes = Packet::Connect {
+        stream: StreamId(2),
+        kind: StreamType::Tcp,
+        port: echo,
+        hostname: "127.0.0.1",
+    }
+    .encode();
+    let priority = ExtPacket::Priority {
+        stream: StreamId(2),
+        class: Priority::Navigation,
+    }
+    .encode();
+    let envelope = menura_core::encode_batch(&[connect_bytes, priority]);
+    ws.send(Message::Binary(envelope))
+        .await
+        .expect("send batch");
+
+    let frame = next_frame(&mut ws).await;
+    let packets = decode_batch(&frame).expect("batch envelope");
+    let mut saw_continue = false;
+    let mut saw_window = false;
+    for packet in packets {
+        if let Ok(Packet::Continue { .. }) = decode(packet) {
+            saw_continue = true;
+        }
+        if let Ok(ExtPacket::WindowUpdate { credit, .. }) = decode_ext_packet(packet) {
+            assert_eq!(credit, 64 * 1024);
+            saw_window = true;
+        }
+    }
+    assert!(saw_continue, "stream open confirmation");
+    assert!(saw_window, "initial flow credit");
+
+    let data = Packet::Data {
+        stream: StreamId(2),
+        payload: b"over menura",
+    }
+    .encode();
+    let envelope = menura_core::encode_batch(&[data]);
+    ws.send(Message::Binary(envelope)).await.expect("send data");
+    let frame = next_frame(&mut ws).await;
+    let packets = decode_batch(&frame).expect("batch");
+    let mut echoed = None;
+    for packet in packets {
+        if let Ok(Packet::Data { payload, .. }) = decode(packet) {
+            echoed = Some(payload.to_vec());
+        }
+    }
+    assert_eq!(echoed.expect("echoed data"), b"over menura".to_vec());
+}
+
+#[tokio::test]
+async fn resume_reattaches_after_websocket_drop() {
+    let echo = echo_server().await;
+    let port = menura_server(Some("secret")).await;
+    let token = [7u8; 16];
+
+    let mut ws = connect(port, "wisp,wisp+menura").await;
+    let _ = next_frame(&mut ws).await;
+    let mut extensions = client_extensions(MenuraExtensions::all(), false, Some(&token));
+    let mut password_entry = Vec::new();
+    let blob = password_metadata("menura", "secret");
+    menura_core::encode_extensions(
+        &[menura_core::Extension {
+            id: menura_core::EXT_PASSWORD,
+            metadata: &blob,
+        }],
+        &mut password_entry,
+    );
+    extensions.extend_from_slice(&password_entry);
+    send(
+        &mut ws,
+        Packet::Info {
+            major: 2,
+            minor: 1,
+            extensions: &extensions,
+        },
+    )
+    .await;
+    let _ = next_frame(&mut ws).await;
+
+    let connect_packet = Packet::Connect {
+        stream: StreamId(9),
+        kind: StreamType::Tcp,
+        port: echo,
+        hostname: "127.0.0.1",
+    }
+    .encode();
+    ws.send(Message::Binary(menura_core::encode_batch(&[
+        connect_packet,
+    ])))
+    .await
+    .expect("connect");
+    let _ = next_frame(&mut ws).await;
+    let data = Packet::Data {
+        stream: StreamId(9),
+        payload: b"before",
+    }
+    .encode();
+    ws.send(Message::Binary(menura_core::encode_batch(&[data])))
+        .await
+        .expect("data");
+    let frame = next_frame(&mut ws).await;
+    assert!(frame.len() > 4, "echo before drop");
+
+    drop(ws);
+
+    let mut ws = connect(port, "wisp,wisp+menura").await;
+    let _ = next_frame(&mut ws).await;
+    send(
+        &mut ws,
+        Packet::Info {
+            major: 2,
+            minor: 1,
+            extensions: &extensions,
+        },
+    )
+    .await;
+    let _ = next_frame(&mut ws).await;
+
+    let mut resume = ExtPacket::Resume {
+        entries: vec![menura_core::ResumeEntry {
+            stream: StreamId(9),
+            recv_offset: 6,
+            send_offset: 6,
+        }],
+    }
+    .encode();
+    let mut resume_packets = Vec::new();
+    resume_packets.append(&mut resume);
+    ws.send(Message::Binary(menura_core::encode_batch(&[
+        resume_packets,
+    ])))
+    .await
+    .expect("resume");
+
+    let data = Packet::Data {
+        stream: StreamId(9),
+        payload: b"after",
+    }
+    .encode();
+    ws.send(Message::Binary(menura_core::encode_batch(&[data])))
+        .await
+        .expect("data after resume");
+    let frame = next_frame(&mut ws).await;
+    let packets = decode_batch(&frame).expect("batch");
+    let mut echoed = None;
+    for packet in packets {
+        if let Ok(Packet::Data { payload, .. }) = decode(packet) {
+            echoed = Some(payload.to_vec());
+        }
+        if let Ok(Packet::Close { reason, .. }) = decode(packet) {
+            panic!("stream closed after resume: {reason:?}");
+        }
+    }
+    assert_eq!(echoed.expect("echo after resume"), b"after".to_vec());
+}

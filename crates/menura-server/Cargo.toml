@@ -1,0 +1,16 @@
+[package]
+name = "menura-server"
+version = "0.1.0"
+description = "Menura relay: stock WISP 2.1 plus Menura extensions"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+menura-core = { path = "../menura-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+
+[lints]
+workspace = true

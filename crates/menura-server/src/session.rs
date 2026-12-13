@@ -1,0 +1,570 @@
+//! Per-connection handshake, packet dispatch, priority lanes, resume registry.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use menura_core::{
+    decode, decode_batch, decode_ext_packet, decode_extensions, encode_batch, negotiate,
+    parse_password_metadata, server_extensions, CloseReason, ExtPacket, MenuraExt,
+    MenuraExtensions, Packet, ServerInfo, StreamId, StreamType, EXT_PASSWORD, VERSION_MAJOR,
+    VERSION_MINOR,
+};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Mutex};
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
+
+use crate::stream::{self, StreamCmd, StreamHandle};
+use crate::Config;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+type Sink = SplitSink<WebSocketStream<TcpStream>, Message>;
+type Source = SplitStream<WebSocketStream<TcpStream>>;
+type Lane = mpsc::UnboundedSender<Vec<u8>>;
+
+const LANES: usize = 4;
+const MAX_BATCH: usize = 64;
+const RESUME_TOKEN_LEN: usize = 16;
+
+#[derive(Default)]
+pub struct Registry {
+    sessions: std::sync::Mutex<HashMap<[u8; RESUME_TOKEN_LEN], Arc<SessionShared>>>,
+}
+
+impl Registry {
+    pub fn get(&self, token: &[u8; RESUME_TOKEN_LEN]) -> Option<Arc<SessionShared>> {
+        self.sessions.lock().expect("registry").get(token).cloned()
+    }
+
+    pub fn insert(&self, token: [u8; RESUME_TOKEN_LEN], session: Arc<SessionShared>) {
+        self.sessions
+            .lock()
+            .expect("registry")
+            .insert(token, session);
+    }
+
+    pub fn remove(&self, token: &[u8; RESUME_TOKEN_LEN]) {
+        self.sessions.lock().expect("registry").remove(token);
+    }
+}
+
+struct State {
+    lanes: Option<[Lane; LANES]>,
+    streams: HashMap<u32, StreamHandle>,
+    batch: bool,
+    flow: bool,
+    buffer_packets: u32,
+    window_bytes: u32,
+    max_streams: usize,
+    diag: bool,
+}
+
+pub struct SessionShared {
+    token: [u8; RESUME_TOKEN_LEN],
+    state: Mutex<State>,
+}
+
+impl SessionShared {
+    fn new(token: [u8; RESUME_TOKEN_LEN], config: &Config, menura: MenuraExtensions) -> Self {
+        Self {
+            token,
+            state: Mutex::new(State {
+                lanes: None,
+                streams: HashMap::new(),
+                batch: menura.has(MenuraExt::Batch),
+                flow: menura.has(MenuraExt::Flow),
+                buffer_packets: config.buffer_packets,
+                window_bytes: config.window_bytes,
+                max_streams: config.max_streams,
+                diag: menura.has(MenuraExt::Diag),
+            }),
+        }
+    }
+
+    pub const fn token(&self) -> &[u8; RESUME_TOKEN_LEN] {
+        &self.token
+    }
+
+    pub async fn on_stream_open(&self, id: StreamId, window: u32, flow: bool) {
+        let state = self.state.lock().await;
+        let opened = Packet::Continue {
+            stream: id,
+            buffer_remaining: state.buffer_packets,
+        }
+        .encode();
+        push_stream(&state, id, opened);
+        if flow {
+            push_stream(
+                &state,
+                id,
+                ExtPacket::WindowUpdate {
+                    stream: id,
+                    credit: window,
+                }
+                .encode(),
+            );
+        }
+    }
+
+    pub async fn on_stream_closed(&self, id: StreamId, reason: CloseReason) {
+        let mut state = self.state.lock().await;
+        state.streams.remove(&id.0);
+        let closed = Packet::Close { stream: id, reason }.encode();
+        push_stream(&state, id, closed);
+    }
+
+    pub async fn emit_data(&self, id: StreamId, chunk: Vec<u8>) {
+        let state = self.state.lock().await;
+        let packet = Packet::Data {
+            stream: id,
+            payload: &chunk,
+        }
+        .encode();
+        push_stream(&state, id, packet);
+    }
+
+    async fn enqueue_system(&self, bytes: Vec<u8>) {
+        let state = self.state.lock().await;
+        push(&state, 0, bytes);
+    }
+}
+
+fn push(state: &State, lane: usize, bytes: Vec<u8>) {
+    if let Some(lanes) = &state.lanes {
+        let _ = lanes[lane.min(LANES - 1)].send(bytes);
+    }
+}
+
+fn push_stream(state: &State, id: StreamId, bytes: Vec<u8>) {
+    let lane = state
+        .streams
+        .get(&id.0)
+        .map_or(LANES - 1, |handle| handle.priority.to_u8() as usize);
+    push(state, lane, bytes);
+}
+
+fn lanes() -> ([Lane; LANES], [mpsc::UnboundedReceiver<Vec<u8>>; LANES]) {
+    let mut senders = Vec::with_capacity(LANES);
+    let mut receivers = Vec::with_capacity(LANES);
+    for _ in 0..LANES {
+        let (tx, rx) = mpsc::unbounded_channel();
+        senders.push(tx);
+        receivers.push(rx);
+    }
+    let senders: [Lane; LANES] = senders.try_into().expect("lanes");
+    let receivers: [mpsc::UnboundedReceiver<Vec<u8>>; LANES] = receivers.try_into().expect("lanes");
+    (senders, receivers)
+}
+
+async fn attach(shared: &Arc<SessionShared>, sink: Sink, batch: bool) {
+    let (senders, receivers) = lanes();
+    shared.state.lock().await.lanes = Some(senders);
+    tokio::spawn(writer(sink, receivers, batch));
+}
+
+async fn writer(mut sink: Sink, lanes: [mpsc::UnboundedReceiver<Vec<u8>>; LANES], batch: bool) {
+    let [mut r0, mut r1, mut r2, mut r3] = lanes;
+    loop {
+        let ready = tokio::select! {
+            biased;
+            value = r0.recv() => value.map(|packet| (0usize, packet)),
+            value = r1.recv() => value.map(|packet| (1usize, packet)),
+            value = r2.recv() => value.map(|packet| (2usize, packet)),
+            value = r3.recv() => value.map(|packet| (3usize, packet)),
+        };
+        let Some((first_lane, first)) = ready else {
+            return;
+        };
+        let mut packets = vec![first];
+        if batch {
+            let lanes = [&mut r0, &mut r1, &mut r2, &mut r3];
+            for lane in lanes.into_iter().skip(first_lane) {
+                while let Ok(packet) = lane.try_recv() {
+                    packets.push(packet);
+                    if packets.len() >= MAX_BATCH {
+                        break;
+                    }
+                }
+            }
+            if sink
+                .send(Message::Binary(encode_batch(&packets)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            for packet in packets {
+                if sink.send(Message::Binary(packet)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn choose_protocol(offered: &str, menura_enabled: bool) -> Option<&'static str> {
+    let tokens: Vec<&str> = offered.split(',').map(str::trim).collect();
+    if menura_enabled && tokens.contains(&"wisp+menura") {
+        return Some("wisp+menura");
+    }
+    if tokens.contains(&"wisp") {
+        return Some("wisp");
+    }
+    None
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn password_from(extensions: &[u8]) -> Option<(String, String)> {
+    let entries = decode_extensions(extensions).ok()?;
+    let entry = entries.iter().find(|entry| entry.id == EXT_PASSWORD)?;
+    let (username, password) = parse_password_metadata(entry.metadata)?;
+    Some((username.to_owned(), password.to_owned()))
+}
+
+fn token_from(extensions: &[u8]) -> Option<[u8; RESUME_TOKEN_LEN]> {
+    let entries = decode_extensions(extensions).ok()?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id == menura_core::EXT_RESUME)?;
+    if entry.metadata.len() != RESUME_TOKEN_LEN {
+        return None;
+    }
+    let mut token = [0u8; RESUME_TOKEN_LEN];
+    token.copy_from_slice(entry.metadata);
+    Some(token)
+}
+
+async fn reject(sink: &mut Option<Sink>, reason: CloseReason) -> Result<(), Error> {
+    if let Some(sink) = sink.as_mut() {
+        let packet = Packet::Close {
+            stream: StreamId::HANDSHAKE,
+            reason,
+        }
+        .encode();
+        let _ = sink.send(Message::Binary(packet)).await;
+        let _ = sink.close().await;
+    }
+    Ok(())
+}
+
+pub async fn serve(
+    socket: TcpStream,
+    config: Config,
+    registry: Arc<Registry>,
+) -> Result<(), Error> {
+    let offered = Arc::new(std::sync::Mutex::new(String::new()));
+    let capture = offered.clone();
+    let menura_enabled = config.menura;
+    let ws = accept_hdr_async(socket, move |request: &Request, mut response: Response| {
+        let mut text = String::new();
+        if let Some(header) = request.headers().get("sec-websocket-protocol") {
+            text = header.to_str().unwrap_or_default().to_owned();
+        }
+        if let Some(protocol) = choose_protocol(&text, menura_enabled) {
+            response.headers_mut().insert(
+                "sec-websocket-protocol",
+                HeaderValue::from_str(protocol).expect("static protocol"),
+            );
+        }
+        *capture.lock().expect("offered") = text;
+        Ok(response)
+    })
+    .await?;
+
+    let offered = offered.lock().expect("offered").clone();
+    let tokens: Vec<&str> = offered.split(',').map(str::trim).collect();
+    let menura = menura_enabled && tokens.contains(&"wisp+menura");
+    let v1 = tokens.iter().all(|token| token.is_empty());
+
+    let (sink, mut source): (Sink, Source) = ws.split();
+    let mut sink = Some(sink);
+
+    if !v1 {
+        let extensions = server_extensions(
+            if menura {
+                MenuraExtensions::all()
+            } else {
+                MenuraExtensions::none()
+            },
+            false,
+            Some(&config.motd),
+            config.password.is_some(),
+        );
+        let info = Packet::Info {
+            major: VERSION_MAJOR,
+            minor: VERSION_MINOR,
+            extensions: &extensions,
+        }
+        .encode();
+        if let Some(sink) = sink.as_mut() {
+            sink.send(Message::Binary(info)).await?;
+        }
+    }
+
+    let mut session: Option<Arc<SessionShared>> = None;
+    let mut batch = false;
+
+    while let Some(message) = source.next().await {
+        let Ok(message) = message else {
+            break;
+        };
+        let Message::Binary(bytes) = message else {
+            continue;
+        };
+        let frames: Vec<&[u8]> = if batch {
+            decode_batch(&bytes)?
+        } else {
+            vec![&bytes[..]]
+        };
+        for frame in frames {
+            match decode(frame) {
+                Ok(Packet::Info {
+                    major,
+                    minor,
+                    extensions,
+                }) => {
+                    if session.is_some() {
+                        continue;
+                    }
+                    if let Some(expected) = &config.password {
+                        let Some((username, password)) = password_from(extensions) else {
+                            reject(&mut sink, CloseReason::AuthRequired).await?;
+                            return Ok(());
+                        };
+                        let user_ok = config.username.is_empty()
+                            || constant_time_eq(username.as_bytes(), config.username.as_bytes());
+                        let secret_ok = constant_time_eq(password.as_bytes(), expected.as_bytes());
+                        if !(user_ok && secret_ok) {
+                            reject(&mut sink, CloseReason::AuthBadCredentials).await?;
+                            return Ok(());
+                        }
+                    }
+                    let info = ServerInfo::parse(major, minor, extensions)?;
+                    let negotiated = negotiate(
+                        &info,
+                        if menura {
+                            MenuraExtensions::all()
+                        } else {
+                            MenuraExtensions::none()
+                        },
+                        MenuraExtensions::none(),
+                    )
+                    .map_err(|_| "incompatible extensions")?;
+                    batch = negotiated.menura.has(MenuraExt::Batch);
+                    let token = token_from(extensions).unwrap_or([0u8; RESUME_TOKEN_LEN]);
+                    let shared = match registry.get(&token) {
+                        Some(existing) => existing,
+                        None => {
+                            let created =
+                                Arc::new(SessionShared::new(token, &config, negotiated.menura));
+                            registry.insert(token, created.clone());
+                            created
+                        }
+                    };
+                    {
+                        let mut state = shared.state.lock().await;
+                        state.batch = batch;
+                        state.flow = negotiated.menura.has(MenuraExt::Flow);
+                        state.diag = negotiated.menura.has(MenuraExt::Diag);
+                    }
+                    if let Some(sink) = sink.take() {
+                        attach(&shared, sink, batch).await;
+                    }
+                    shared
+                        .enqueue_system(
+                            Packet::Continue {
+                                stream: StreamId::HANDSHAKE,
+                                buffer_remaining: config.buffer_packets,
+                            }
+                            .encode(),
+                        )
+                        .await;
+                    session = Some(shared);
+                }
+                Ok(Packet::Connect {
+                    stream,
+                    kind,
+                    port,
+                    hostname,
+                }) => {
+                    if kind == StreamType::Udp {
+                        if let Some(shared) = &session {
+                            shared
+                                .enqueue_system(
+                                    Packet::Close {
+                                        stream,
+                                        reason: CloseReason::InvalidInfo,
+                                    }
+                                    .encode(),
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
+                    if session.is_none() {
+                        if config.password.is_some() {
+                            reject(&mut sink, CloseReason::AuthRequired).await?;
+                            return Ok(());
+                        }
+                        let created = Arc::new(SessionShared::new(
+                            [0u8; RESUME_TOKEN_LEN],
+                            &config,
+                            MenuraExtensions::none(),
+                        ));
+                        if let Some(sink) = sink.take() {
+                            attach(&created, sink, false).await;
+                        }
+                        session = Some(created);
+                    }
+                    let Some(shared) = session.clone() else {
+                        continue;
+                    };
+                    let (flow, window, limit) = {
+                        let state = shared.state.lock().await;
+                        (state.flow, state.window_bytes, state.max_streams)
+                    };
+                    if shared.state.lock().await.streams.len() >= limit {
+                        shared
+                            .enqueue_system(
+                                Packet::Close {
+                                    stream,
+                                    reason: CloseReason::Throttled,
+                                }
+                                .encode(),
+                            )
+                            .await;
+                        continue;
+                    }
+                    let spec = stream::StreamSpec {
+                        id: stream,
+                        host: hostname.to_owned(),
+                        port,
+                        window,
+                        flow,
+                    };
+                    let handle = stream::spawn(shared.clone(), spec);
+                    shared.state.lock().await.streams.insert(stream.0, handle);
+                }
+                Ok(Packet::Data { stream, payload }) => {
+                    if let Some(shared) = &session {
+                        let state = shared.state.lock().await;
+                        if let Some(handle) = state.streams.get(&stream.0) {
+                            let _ = handle.cmd.try_send(StreamCmd::Data(payload.to_vec()));
+                        }
+                    }
+                }
+                Ok(Packet::Close { stream, .. }) => {
+                    if let Some(shared) = &session {
+                        let mut state = shared.state.lock().await;
+                        if let Some(handle) = state.streams.remove(&stream.0) {
+                            let _ = handle.cmd.try_send(StreamCmd::Close);
+                        }
+                    }
+                }
+                Ok(Packet::Continue { .. }) => {}
+                Err(_) => {
+                    let Ok(packet) = decode_ext_packet(frame) else {
+                        continue;
+                    };
+                    let Some(shared) = session.clone() else {
+                        continue;
+                    };
+                    match packet {
+                        ExtPacket::WindowUpdate { stream, credit } => {
+                            let state = shared.state.lock().await;
+                            if let Some(handle) = state.streams.get(&stream.0) {
+                                let _ = handle.cmd.try_send(StreamCmd::Window(credit));
+                            }
+                        }
+                        ExtPacket::Priority { stream, class } => {
+                            let mut state = shared.state.lock().await;
+                            if let Some(handle) = state.streams.get_mut(&stream.0) {
+                                handle.priority = class;
+                            }
+                        }
+                        ExtPacket::Resume { entries } => {
+                            let mut state = shared.state.lock().await;
+                            let live: Vec<u32> =
+                                entries.iter().map(|entry| entry.stream.0).collect();
+                            let stale: Vec<u32> = state
+                                .streams
+                                .keys()
+                                .copied()
+                                .filter(|id| !live.contains(id))
+                                .collect();
+                            for id in stale {
+                                if let Some(handle) = state.streams.remove(&id) {
+                                    let _ = handle.cmd.try_send(StreamCmd::Close);
+                                }
+                            }
+                            let missing: Vec<StreamId> = entries
+                                .iter()
+                                .map(|entry| entry.stream)
+                                .filter(|stream| !state.streams.contains_key(&stream.0))
+                                .collect();
+                            drop(state);
+                            for stream in missing {
+                                shared
+                                    .enqueue_system(
+                                        Packet::Close {
+                                            stream,
+                                            reason: CloseReason::Unreachable,
+                                        }
+                                        .encode(),
+                                    )
+                                    .await;
+                            }
+                        }
+                        ExtPacket::Ping { nonce } => {
+                            shared
+                                .enqueue_system(ExtPacket::Pong { nonce }.encode())
+                                .await;
+                        }
+                        ExtPacket::Pong { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(shared) = session {
+        {
+            let mut state = shared.state.lock().await;
+            state.lanes = None;
+        }
+        let ttl = config.resume_ttl.max(Duration::from_millis(1));
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let mut state = shared.state.lock().await;
+            if state.lanes.is_some() {
+                return;
+            }
+            for (_, handle) in state.streams.drain() {
+                let _ = handle.cmd.try_send(StreamCmd::Close);
+            }
+            let token = shared.token;
+            drop(state);
+            registry.remove(&token);
+        });
+    }
+
+    Ok(())
+}
