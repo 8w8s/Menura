@@ -1,7 +1,7 @@
 //! Menura wasm client for the browser engine's service worker.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use menura_core::{
@@ -15,16 +15,37 @@ use wasm_bindgen::JsCast;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 
 const CHANNELS: usize = 2;
+/// Upper bound on callback passes per incoming message. A callback that keeps
+/// producing events cannot spin the page forever.
+const MAX_EVENT_PASSES: usize = 32;
+/// Delay before a dead channel is rebuilt.
+const RECONNECT_MS: i32 = 500;
+/// Client bytes allowed on the wire without an acknowledgement. Everything in
+/// this window is kept, so a reconnect can resend exactly what the relay never
+/// applied. `send` returns false while the window is full.
+const SEND_WINDOW: usize = 256 * 1024;
+/// Size of one resent chunk after a reconnect.
+const RESEND_CHUNK: usize = 16 * 1024;
 
 struct Channel {
-    socket: WebSocket,
+    socket: Option<WebSocket>,
+    /// Bumped every time the socket is replaced. Handlers from a previous
+    /// socket check this and ignore themselves, so a reconnect cannot end up
+    /// with two live sockets scheduling each other forever.
+    generation: u32,
     open: bool,
     rtt_start: f64,
+    /// What this channel negotiated. Per channel, because a racing channel can
+    /// still be handshaking while the other one is already batching.
+    negotiated: MenuraExtensions,
 }
 
 struct StreamSlot {
     id: StreamId,
     origin: String,
+    /// The channel the CONNECT went out on. Every later packet for this stream
+    /// stays here; a proxy stream cannot move between connections.
+    channel: u8,
     credit: u32,
     /// Bytes received and not yet handed to the application.
     pending: Vec<u8>,
@@ -32,6 +53,14 @@ struct StreamSlot {
     offset: u64,
     /// Bytes handed to the relay on this stream.
     sent: u64,
+    /// Bytes the relay has confirmed it wrote upstream. Everything after this is
+    /// still in `out` and is resent when the channel comes back.
+    acked: u64,
+    /// Written but not yet acknowledged bytes, oldest first.
+    out: VecDeque<u8>,
+    /// Set once the relay closed the stream. The slot survives until the
+    /// application has drained what was already buffered.
+    closed: Option<u8>,
 }
 
 struct Inner {
@@ -41,41 +70,109 @@ struct Inner {
     channels: Vec<Channel>,
     streams: HashMap<u32, StreamSlot>,
     callback: Option<js_sys::Function>,
-    negotiated: MenuraExtensions,
-    batch: bool,
+    events: Vec<String>,
     next_id: u32,
     credentials: Option<(String, String)>,
 }
 
 impl Inner {
     fn emit(&mut self, channel: u8, packet: Vec<u8>) {
-        let batch = self.batch;
         let Some(entry) = self.channels.get(channel as usize) else {
             return;
         };
         if !entry.open {
             return;
         }
-        let payload = if batch {
+        let payload = if entry.negotiated.has(MenuraExt::Batch) {
             encode_batch(&[packet])
         } else {
             packet
         };
-        let _ = entry.socket.send_with_u8_array(&payload);
+        if let Some(socket) = entry.socket.as_ref() {
+            let _ = socket.send_with_u8_array(&payload);
+        }
     }
 
-    fn notify(&self, json: String) {
-        if let Some(callback) = &self.callback {
-            let _ = callback.call1(&JsValue::NULL, &JsValue::from_str(&json));
-        }
+    fn notify(&mut self, json: String) {
+        self.events.push(json);
+    }
+
+    fn flow(&self, channel: u8) -> bool {
+        self.channels
+            .get(channel as usize)
+            .is_some_and(|entry| entry.open && entry.negotiated.has(MenuraExt::Flow))
     }
 }
 
-fn route_of(inner: &mut Inner, stream: u32) -> Option<(StreamId, u8)> {
-    let origin = inner.streams.get(&stream)?.origin.clone();
-    let id = inner.streams.get(&stream)?.id;
-    let channel = inner.pool.pick(&origin)?;
-    Some((id, channel))
+/// 16 byte resume token from the host's CSPRNG.
+///
+/// Reaches `globalThis.crypto` rather than `window.crypto`, because this crate
+/// runs inside a service worker where `window` does not exist.
+fn random_token() -> Vec<u8> {
+    let mut token = vec![0u8; 16];
+    let global = js_sys::global();
+    let crypto = js_sys::Reflect::get(&global, &JsValue::from_str("crypto")).ok();
+    if let Some(crypto) = crypto {
+        if let Ok(fill) = js_sys::Reflect::get(&crypto, &JsValue::from_str("getRandomValues")) {
+            if let Ok(fill) = fill.dyn_into::<js_sys::Function>() {
+                let array = js_sys::Uint8Array::new_with_length(16);
+                if fill.call1(&crypto, &array).is_ok() {
+                    array.copy_to(&mut token);
+                    return token;
+                }
+            }
+        }
+    }
+    for byte in token.iter_mut() {
+        *byte = (js_sys::Math::random() * 256.0) as u8;
+    }
+    token
+}
+
+/// Runs the reconnect for a channel after `delay` ms using the host timer.
+///
+/// Same reasoning as [`random_token`]: no `window` dependency, so this works in
+/// a page, in a worker and under a node host.
+fn later(inner: Rc<RefCell<Inner>>, id: u8, delay: i32) {
+    let callback = Closure::<dyn FnMut()>::new(move || reconnect_channel(&inner, id));
+    let global = js_sys::global();
+    let scheduled = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout"))
+        .ok()
+        .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+        .is_some_and(|set_timeout| {
+            set_timeout
+                .call2(
+                    &global,
+                    callback.as_ref().unchecked_ref(),
+                    &JsValue::from_f64(f64::from(delay)),
+                )
+                .is_ok()
+        });
+    if scheduled {
+        callback.forget();
+    }
+}
+
+/// Hands queued events to the JS callback with no borrow held.
+///
+/// A callback that calls back into the client (read, send, close) must never see
+/// a borrowed RefCell, so events are queued and drained here.
+fn flush(inner: &Rc<RefCell<Inner>>) {
+    for _ in 0..MAX_EVENT_PASSES {
+        let (callback, events) = {
+            let mut inner = inner.borrow_mut();
+            (inner.callback.clone(), std::mem::take(&mut inner.events))
+        };
+        if events.is_empty() {
+            return;
+        }
+        let Some(callback) = callback else {
+            return;
+        };
+        for event in events {
+            let _ = callback.call1(&JsValue::NULL, &JsValue::from_str(&event));
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -87,15 +184,17 @@ pub struct MenuraClient {
 impl MenuraClient {
     #[wasm_bindgen(constructor)]
     pub fn new(urls: Vec<String>, resume_token: Option<Vec<u8>>) -> MenuraClient {
+        let token = resume_token
+            .filter(|token| token.len() == 16 && token.iter().any(|byte| *byte != 0))
+            .unwrap_or_else(random_token);
         let inner = Rc::new(RefCell::new(Inner {
             urls,
-            token: resume_token.unwrap_or_else(|| vec![0u8; 16]),
+            token,
             pool: Pool::new(CHANNELS),
             channels: Vec::new(),
             streams: HashMap::new(),
             callback: None,
-            negotiated: MenuraExtensions::none(),
-            batch: false,
+            events: Vec::new(),
             next_id: 1,
             credentials: None,
         }));
@@ -110,16 +209,17 @@ impl MenuraClient {
 
     pub fn on_event(&self, callback: js_sys::Function) {
         self.inner.borrow_mut().callback = Some(callback);
+        flush(&self.inner);
     }
 
     pub fn open_stream(&self, host: String, port: u16, kind: u8) -> u32 {
         let mut inner = self.inner.borrow_mut();
-        let id = inner.next_id;
-        inner.next_id += 1;
         let origin = format!("{host}:{port}");
         let Some(channel) = inner.pool.pick(&origin) else {
             return 0;
         };
+        let id = inner.next_id;
+        inner.next_id += 1;
         let stream = StreamId(id);
         let stream_type = if kind == 2 {
             StreamType::Udp
@@ -134,15 +234,20 @@ impl MenuraClient {
         }
         .encode();
         inner.emit(channel, packet);
+        inner.pool.bind(&origin, channel);
         inner.streams.insert(
             id,
             StreamSlot {
                 id: stream,
                 origin,
+                channel,
                 credit: 0,
                 pending: Vec::new(),
                 offset: 0,
                 sent: 0,
+                acked: 0,
+                out: VecDeque::new(),
+                closed: None,
             },
         );
         id
@@ -150,7 +255,11 @@ impl MenuraClient {
 
     pub fn set_priority(&self, stream: u32, class: u8) {
         let mut inner = self.inner.borrow_mut();
-        let Some((id, channel)) = route_of(&mut inner, stream) else {
+        let Some((id, channel)) = inner
+            .streams
+            .get(&stream)
+            .map(|slot| (slot.id, slot.channel))
+        else {
             return;
         };
         let packet = ExtPacket::Priority {
@@ -161,13 +270,32 @@ impl MenuraClient {
         inner.emit(channel, packet);
     }
 
-    pub fn send(&self, stream: u32, data: &[u8]) {
+    /// Writes bytes to the stream.
+    ///
+    /// Returns false when nothing was written: the channel is down, the stream
+    /// is gone, or the send window is full. The caller must not treat that as
+    /// sent. Retry after the next `open` event, which is also when the stream is
+    /// resumed with everything the relay has not acknowledged.
+    pub fn send(&self, stream: u32, data: &[u8]) -> bool {
         let mut inner = self.inner.borrow_mut();
-        let Some((id, channel)) = route_of(&mut inner, stream) else {
-            return;
+        let Some((id, channel, closed, room)) = inner.streams.get(&stream).map(|slot| {
+            (
+                slot.id,
+                slot.channel,
+                slot.closed.is_some(),
+                slot.out.len() + data.len() <= SEND_WINDOW,
+            )
+        }) else {
+            return false;
         };
-        if let Some(slot) = inner.streams.get_mut(&stream) {
-            slot.sent += data.len() as u64;
+        if closed
+            || !room
+            || !inner
+                .channels
+                .get(channel as usize)
+                .is_some_and(|entry| entry.open)
+        {
+            return false;
         }
         let packet = Packet::Data {
             stream: id,
@@ -175,6 +303,11 @@ impl MenuraClient {
         }
         .encode();
         inner.emit(channel, packet);
+        if let Some(slot) = inner.streams.get_mut(&stream) {
+            slot.out.extend(data.iter().copied());
+            slot.sent += data.len() as u64;
+        }
+        true
     }
 
     /// Drains everything received on the stream and returns it.
@@ -184,32 +317,36 @@ impl MenuraClient {
     /// reading a stream leaves at most one window of bytes buffered here.
     pub fn read(&self, stream: u32) -> Vec<u8> {
         let mut inner = self.inner.borrow_mut();
-        let Some((id, origin, bytes)) = inner.streams.get_mut(&stream).map(|slot| {
-            (
-                slot.id,
-                slot.origin.clone(),
-                std::mem::take(&mut slot.pending),
-            )
+        let Some((id, channel, bytes, finished)) = inner.streams.get_mut(&stream).map(|slot| {
+            let bytes = std::mem::take(&mut slot.pending);
+            let finished = slot.closed.is_some() && bytes.is_empty();
+            (slot.id, slot.channel, bytes, finished)
         }) else {
             return Vec::new();
         };
-        if bytes.is_empty() || !inner.negotiated.has(MenuraExt::Flow) {
+        if finished {
+            inner.streams.remove(&stream);
             return bytes;
         }
-        if let Some(channel) = inner.pool.pick(&origin) {
-            let update = ExtPacket::WindowUpdate {
-                stream: id,
-                credit: bytes.len() as u32,
-            }
-            .encode();
-            inner.emit(channel, update);
+        if bytes.is_empty() || !inner.flow(channel) {
+            return bytes;
         }
+        let update = ExtPacket::WindowUpdate {
+            stream: id,
+            credit: bytes.len() as u32,
+        }
+        .encode();
+        inner.emit(channel, update);
         bytes
     }
 
     pub fn close_stream(&self, stream: u32) {
         let mut inner = self.inner.borrow_mut();
-        let Some((id, channel)) = route_of(&mut inner, stream) else {
+        let Some((id, channel)) = inner
+            .streams
+            .get(&stream)
+            .map(|slot| (slot.id, slot.channel))
+        else {
             return;
         };
         inner.streams.remove(&stream);
@@ -219,6 +356,20 @@ impl MenuraClient {
         }
         .encode();
         inner.emit(channel, packet);
+    }
+
+    /// Rebuilds every channel.
+    ///
+    /// Live streams keep their ids and offsets and are resumed on the new
+    /// sockets, which is what a network change needs. Safe to call at any time.
+    pub fn reconnect(&self) {
+        let ids: Vec<u8> = {
+            let inner = self.inner.borrow();
+            (0..inner.channels.len()).map(|id| id as u8).collect()
+        };
+        for id in ids {
+            reconnect_channel(&self.inner, id);
+        }
     }
 
     pub fn stats(&self) -> String {
@@ -233,108 +384,177 @@ impl MenuraClient {
                     .channel(index as u8)
                     .map_or(0, |entry| entry.rtt_micros);
                 format!(
-                    "{{\"channel\":{index},\"open\":{},\"rtt_micros\":{rtt}}}",
-                    channel.open
+                    "{{\"channel\":{index},\"open\":{},\"rtt_micros\":{rtt},\"extensions\":\"{}\"}}",
+                    channel.open,
+                    channel.negotiated.names().join(",")
                 )
             })
             .collect();
+        let mut negotiated = MenuraExtensions::none();
+        for channel in &inner.channels {
+            if channel.open {
+                negotiated = negotiated.union(channel.negotiated);
+            }
+        }
         format!(
             "{{\"channels\":[{}],\"streams\":{},\"extensions\":\"{}\"}}",
             channels.join(","),
             inner.streams.len(),
-            inner.negotiated.names().join(",")
+            negotiated.names().join(",")
         )
     }
 
     pub fn resume(&self) {
         let mut inner = self.inner.borrow_mut();
-        let entries: Vec<ResumeEntry> = inner
-            .streams
-            .values()
-            .map(|slot| ResumeEntry {
-                stream: slot.id,
-                recv_offset: slot.offset,
-                send_offset: slot.sent,
-            })
-            .collect();
         let Some(channel) = inner.pool.best() else {
             return;
         };
-        if entries.is_empty() {
-            return;
-        }
-        let packet = ExtPacket::Resume { entries }.encode();
-        inner.emit(channel, packet);
+        resume_on(&mut inner, channel);
     }
 
     fn connect(&self) {
-        let mut inner = self.inner.borrow_mut();
-        let urls = inner.urls.clone();
-        for (index, url) in urls.iter().take(CHANNELS).enumerate() {
-            let id = index as u8;
-            let protocols = js_sys::Array::new();
-            for protocol in menura_core::CLIENT_SUBPROTOCOLS {
-                protocols.push(&JsValue::from_str(protocol));
+        let urls = { self.inner.borrow().urls.clone() };
+        {
+            let mut inner = self.inner.borrow_mut();
+            for index in 0..urls.len().min(CHANNELS) {
+                inner.channels.push(Channel {
+                    socket: None,
+                    generation: 0,
+                    open: false,
+                    rtt_start: 0.0,
+                    negotiated: MenuraExtensions::none(),
+                });
+                let _ = index;
             }
-            match WebSocket::new_with_str_sequence(url, &protocols.into()) {
-                Ok(socket) => {
-                    socket.set_binary_type(BinaryType::Arraybuffer);
-                    install_handlers(self.inner.clone(), id, &socket);
-                    inner.channels.push(Channel {
-                        socket,
-                        open: false,
-                        rtt_start: 0.0,
-                    });
-                }
-                Err(_) => {
-                    inner.notify(format!("{{\"kind\":\"error\",\"channel\":{id}}}"));
-                }
-            }
+        }
+        for id in 0..urls.len().min(CHANNELS) {
+            reconnect_channel(&self.inner, id as u8);
         }
     }
 }
 
-fn install_handlers(inner: Rc<RefCell<Inner>>, id: u8, socket: &WebSocket) {
+fn reconnect_channel(inner: &Rc<RefCell<Inner>>, id: u8) {
+    let (url, generation) = {
+        let mut inner = inner.borrow_mut();
+        if id as usize >= inner.channels.len() {
+            return;
+        }
+        let url = inner
+            .urls
+            .get(id as usize)
+            .or_else(|| inner.urls.first())
+            .cloned();
+        let channel = &mut inner.channels[id as usize];
+        channel.generation = channel.generation.wrapping_add(1);
+        let generation = channel.generation;
+        channel.open = false;
+        channel.rtt_start = 0.0;
+        channel.negotiated = MenuraExtensions::none();
+        if let Some(old) = channel.socket.take() {
+            let _ = old.close();
+        }
+        (url, generation)
+    };
+    let Some(url) = url else {
+        return;
+    };
+    let protocols = js_sys::Array::new();
+    for protocol in menura_core::CLIENT_SUBPROTOCOLS {
+        protocols.push(&JsValue::from_str(protocol));
+    }
+    match WebSocket::new_with_str_sequence(&url, &protocols.into()) {
+        Ok(socket) => {
+            socket.set_binary_type(BinaryType::Arraybuffer);
+            install_handlers(inner.clone(), id, generation, &socket);
+            let mut inner = inner.borrow_mut();
+            if let Some(channel) = inner.channels.get_mut(id as usize) {
+                if channel.generation == generation {
+                    channel.socket = Some(socket);
+                }
+            }
+            inner.notify(format!("{{\"kind\":\"connecting\",\"channel\":{id}}}"));
+        }
+        Err(_) => {
+            inner
+                .borrow_mut()
+                .notify(format!("{{\"kind\":\"error\",\"channel\":{id}}}"));
+            later(inner.clone(), id, RECONNECT_MS);
+        }
+    }
+    flush(inner);
+}
+
+fn current_generation(inner: &Rc<RefCell<Inner>>, id: u8, generation: u32) -> bool {
+    inner
+        .borrow()
+        .channels
+        .get(id as usize)
+        .is_some_and(|channel| channel.generation == generation)
+}
+
+fn install_handlers(inner: Rc<RefCell<Inner>>, id: u8, generation: u32, socket: &WebSocket) {
     let on_open = {
         let inner = inner.clone();
-        Closure::<dyn FnMut()>::new(move || on_channel_open(&inner, id))
+        Closure::<dyn FnMut()>::new(move || {
+            if current_generation(&inner, id, generation) {
+                on_channel_open(&inner, id);
+            }
+        })
     };
     socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     let on_message = {
         let inner = inner.clone();
         Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-            on_channel_message(&inner, id, &event)
+            if current_generation(&inner, id, generation) {
+                on_channel_message(&inner, id, &event);
+            }
         })
     };
     socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     let on_close = {
         let inner = inner.clone();
-        Closure::<dyn FnMut()>::new(move || on_channel_close(&inner, id))
+        Closure::<dyn FnMut()>::new(move || {
+            if current_generation(&inner, id, generation) {
+                on_channel_close(&inner, id);
+            }
+        })
     };
     socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-    // ponytail: handlers live as long as the page; a teardown pass is only
-    // needed if a caller churns channels in a long-lived session.
+    // The handlers live as long as the socket they are attached to, and the
+    // client rebuilds sockets rather than churning them per request.
     on_open.forget();
     on_message.forget();
     on_close.forget();
 }
 
 fn on_channel_open(inner: &Rc<RefCell<Inner>>, id: u8) {
-    let mut inner = inner.borrow_mut();
-    let mut protocol = String::new();
-    if let Some(channel) = inner.channels.get_mut(id as usize) {
-        channel.open = true;
-        channel.rtt_start = js_sys::Date::now();
-        protocol = channel.socket.protocol();
-    }
-    inner.pool.on_open_ok(id);
+    let (protocol, token, credentials) = {
+        let mut inner = inner.borrow_mut();
+        let mut protocol = String::new();
+        if let Some(channel) = inner.channels.get_mut(id as usize) {
+            channel.open = true;
+            channel.rtt_start = js_sys::Date::now();
+            protocol = channel
+                .socket
+                .as_ref()
+                .map(|socket| socket.protocol())
+                .unwrap_or_default();
+        }
+        inner.pool.on_open_ok(id);
+        let token = if inner.token.iter().any(|byte| *byte != 0) {
+            Some(inner.token.clone())
+        } else {
+            None
+        };
+        (protocol, token, inner.credentials.clone())
+    };
     let offers = if protocol.contains("menura") {
         MenuraExtensions::all()
     } else {
         MenuraExtensions::none()
     };
-    let mut extensions = client_extensions(offers, false, Some(&inner.token.clone()));
-    if let Some((user, pass)) = inner.credentials.clone() {
+    let mut extensions = client_extensions(offers, false, token.as_deref());
+    if let Some((user, pass)) = credentials {
         let blob = password_metadata(&user, &pass);
         encode_extensions(
             &[Extension {
@@ -344,18 +564,20 @@ fn on_channel_open(inner: &Rc<RefCell<Inner>>, id: u8) {
             &mut extensions,
         );
     }
-    inner.negotiated = MenuraExtensions::none();
-    inner.batch = false;
     let packet = Packet::Info {
         major: VERSION_MAJOR,
         minor: VERSION_MINOR,
         extensions: &extensions,
     }
     .encode();
-    inner.emit(id, packet);
-    inner.notify(format!(
-        "{{\"kind\":\"open\",\"channel\":{id},\"protocol\":\"{protocol}\"}}"
-    ));
+    {
+        let mut inner = inner.borrow_mut();
+        inner.notify(format!(
+            "{{\"kind\":\"open\",\"channel\":{id},\"protocol\":\"{protocol}\"}}"
+        ));
+        inner.emit(id, packet);
+    }
+    flush(inner);
 }
 
 fn on_channel_message(inner: &Rc<RefCell<Inner>>, id: u8, event: &MessageEvent) {
@@ -363,30 +585,36 @@ fn on_channel_message(inner: &Rc<RefCell<Inner>>, id: u8, event: &MessageEvent) 
         return;
     };
     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-    let mut inner = inner.borrow_mut();
-    let sample = inner.channels.get_mut(id as usize).and_then(|channel| {
-        if channel.rtt_start <= 0.0 {
-            return None;
+    {
+        let mut inner = inner.borrow_mut();
+        let sample = inner.channels.get_mut(id as usize).and_then(|channel| {
+            if channel.rtt_start <= 0.0 {
+                return None;
+            }
+            let micros = ((js_sys::Date::now() - channel.rtt_start) * 1000.0) as u32;
+            channel.rtt_start = 0.0;
+            Some(micros)
+        });
+        if let Some(micros) = sample {
+            inner.pool.on_rtt_sample(id, micros);
         }
-        let micros = ((js_sys::Date::now() - channel.rtt_start) * 1000.0) as u32;
-        channel.rtt_start = 0.0;
-        Some(micros)
-    });
-    if let Some(micros) = sample {
-        inner.pool.on_rtt_sample(id, micros);
+        let batch = inner
+            .channels
+            .get(id as usize)
+            .is_some_and(|channel| channel.negotiated.has(MenuraExt::Batch));
+        let frames: Vec<&[u8]> = if batch {
+            decode_batch(&bytes).unwrap_or_default()
+        } else {
+            vec![&bytes[..]]
+        };
+        for frame in frames {
+            handle_frame(&mut inner, id, frame);
+        }
     }
-    let batch = inner.batch;
-    let frames: Vec<&[u8]> = if batch {
-        decode_batch(&bytes).unwrap_or_default()
-    } else {
-        vec![&bytes[..]]
-    };
-    for frame in frames {
-        handle_frame(&mut inner, frame);
-    }
+    flush(inner);
 }
 
-fn handle_frame(inner: &mut Inner, frame: &[u8]) {
+fn handle_frame(inner: &mut Inner, channel: u8, frame: &[u8]) {
     match decode(frame) {
         Ok(Packet::Info {
             major,
@@ -394,17 +622,23 @@ fn handle_frame(inner: &mut Inner, frame: &[u8]) {
             extensions,
         }) => {
             if let Ok(info) = ServerInfo::parse(major, minor, extensions) {
-                if let Ok(negotiated) =
+                let mut negotiated = MenuraExtensions::none();
+                if let Ok(result) =
                     negotiate(&info, MenuraExtensions::all(), MenuraExtensions::none())
                 {
-                    inner.negotiated = negotiated.menura;
-                    inner.batch = negotiated.menura.has(MenuraExt::Batch);
+                    negotiated = result.menura;
+                }
+                if let Some(state) = inner.channels.get_mut(channel as usize) {
+                    state.negotiated = negotiated;
                 }
                 let motd = info.motd.unwrap_or("").to_owned();
                 inner.notify(format!(
                     "{{\"kind\":\"server_info\",\"motd\":\"{}\",\"version\":\"{major}.{minor}\"}}",
                     motd.replace('"', "'")
                 ));
+                if !inner.streams.is_empty() {
+                    resume_on(inner, channel);
+                }
             }
         }
         Ok(Packet::Continue {
@@ -431,7 +665,16 @@ fn handle_frame(inner: &mut Inner, frame: &[u8]) {
             ));
         }
         Ok(Packet::Close { stream, reason }) => {
-            inner.streams.remove(&stream.0);
+            let done = match inner.streams.get_mut(&stream.0) {
+                Some(slot) => {
+                    slot.closed = Some(reason.to_u8());
+                    slot.pending.is_empty()
+                }
+                None => false,
+            };
+            if done {
+                inner.streams.remove(&stream.0);
+            }
             inner.notify(format!(
                 "{{\"kind\":\"close\",\"stream\":{},\"reason\":{}}}",
                 stream.0,
@@ -439,23 +682,92 @@ fn handle_frame(inner: &mut Inner, frame: &[u8]) {
             ));
         }
         Ok(Packet::Connect { .. }) => {}
-        Err(_) => {
-            if let Ok(ExtPacket::WindowUpdate { stream, credit }) =
-                menura_core::decode_ext_packet(frame)
-            {
+        Err(_) => match menura_core::decode_ext_packet(frame) {
+            Ok(ExtPacket::WindowUpdate { stream, credit }) => {
                 if let Some(slot) = inner.streams.get_mut(&stream.0) {
                     slot.credit = slot.credit.saturating_add(credit);
                 }
             }
+            Ok(ExtPacket::Ack { stream, applied }) => {
+                if let Some(slot) = inner.streams.get_mut(&stream.0) {
+                    // Never drop past what was written: a stale or bogus ack
+                    // must not make the client forget bytes the relay still owes
+                    // the origin.
+                    let written = slot.acked.saturating_add(slot.out.len() as u64);
+                    let applied = applied.min(written);
+                    if applied > slot.acked {
+                        let count = (applied - slot.acked) as usize;
+                        slot.out.drain(..count);
+                        slot.acked = applied;
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+/// Re-declares every live stream on a freshly opened channel.
+fn resume_on(inner: &mut Inner, channel: u8) {
+    if !inner.streams.values().any(|slot| slot.channel == channel) {
+        return;
+    }
+    let mut entries = Vec::with_capacity(inner.streams.len());
+    let mut origins = Vec::with_capacity(inner.streams.len());
+    for slot in inner.streams.values_mut() {
+        if slot.channel != channel {
+            continue;
         }
+        entries.push(ResumeEntry {
+            stream: slot.id,
+            recv_offset: slot.offset,
+            send_offset: slot.sent,
+        });
+        origins.push(slot.origin.clone());
+    }
+    for origin in origins {
+        inner.pool.bind(&origin, channel);
+    }
+    let packet = ExtPacket::Resume { entries }.encode();
+    inner.emit(channel, packet);
+    // Resend the unacknowledged tail. Without this a drop in the last round trip
+    // loses client bytes, because nothing else would ever ask for them again.
+    let resend: Vec<(StreamId, Vec<u8>)> = inner
+        .streams
+        .values()
+        .filter(|slot| !slot.out.is_empty())
+        .flat_map(|slot| {
+            let id = slot.id;
+            let bytes: Vec<u8> = slot.out.iter().copied().collect();
+            bytes
+                .chunks(RESEND_CHUNK)
+                .map(move |chunk| (id, chunk.to_vec()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (id, chunk) in resend {
+        inner.emit(
+            channel,
+            Packet::Data {
+                stream: id,
+                payload: &chunk,
+            }
+            .encode(),
+        );
     }
 }
 
 fn on_channel_close(inner: &Rc<RefCell<Inner>>, id: u8) {
-    let mut inner = inner.borrow_mut();
-    if let Some(channel) = inner.channels.get_mut(id as usize) {
-        channel.open = false;
+    {
+        let mut inner = inner.borrow_mut();
+        if let Some(channel) = inner.channels.get_mut(id as usize) {
+            channel.open = false;
+            channel.socket = None;
+            channel.negotiated = MenuraExtensions::none();
+        }
+        inner.pool.on_open_failed(id);
+        inner.notify(format!("{{\"kind\":\"channel_closed\",\"channel\":{id}}}"));
     }
-    inner.pool.on_open_failed(id);
-    inner.notify(format!("{{\"kind\":\"channel_closed\",\"channel\":{id}}}"));
+    flush(inner);
+    later(inner.clone(), id, RECONNECT_MS);
 }
