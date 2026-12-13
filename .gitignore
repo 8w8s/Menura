@@ -1,3 +1,5 @@
-target/
+/target
 plan.md
 progress.md
+capture*.json
+tools/

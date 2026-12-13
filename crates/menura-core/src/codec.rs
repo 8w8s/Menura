@@ -272,6 +272,24 @@ pub fn encode_extensions(extensions: &[Extension<'_>], out: &mut Vec<u8>) {
     }
 }
 
+impl core::fmt::Display for CodecError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => write!(formatter, "packet truncated"),
+            Self::UnknownPacketType(packet) => {
+                write!(formatter, "unknown packet type 0x{packet:02x}")
+            }
+            Self::UnknownStreamType(kind) => write!(formatter, "unknown stream type 0x{kind:02x}"),
+            Self::InvalidHostname => write!(formatter, "hostname is not utf-8"),
+            Self::ExtensionLengthOverflow => {
+                write!(formatter, "extension length past end of payload")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
