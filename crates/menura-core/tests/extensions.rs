@@ -2,9 +2,9 @@
 
 use menura_core::{
     client_extensions, decode, decode_batch, decode_ext_packet, encode_batch, key_auth_metadata,
-    negotiate, parse_password_metadata, password_metadata, server_extensions, ByteCredit,
-    CloseReason, CodecError, ExtPacket, MenuraExt, MenuraExtensions, NegotiateError, Packet,
-    Priority, ResumeEntry, ServerInfo, StreamId, CLIENT_SUBPROTOCOLS,
+    negotiate, parse_password_metadata, password_metadata, server_extensions, CloseReason,
+    CodecError, ExtPacket, MenuraExt, MenuraExtensions, NegotiateError, Packet, Priority,
+    ResumeEntry, ServerInfo, StreamId, CLIENT_SUBPROTOCOLS,
 };
 
 fn hex_bytes(text: &str) -> Vec<u8> {
@@ -241,32 +241,6 @@ fn batch_envelope_round_trips() {
         assert_eq!(decoded[index], packet.as_slice());
     }
     assert_eq!(decode_batch(&[0, 0, 0, 9, 1]), Err(CodecError::Truncated));
-}
-
-#[test]
-fn byte_credit_gates_sends_until_window_update() {
-    let mut credit = ByteCredit::new(8);
-    assert!(credit.can_send(8));
-    assert!(!credit.can_send(9));
-    credit.on_sent(8);
-    assert_eq!(credit.available(), 0);
-    assert!(!credit.can_send(1));
-    credit.on_window_update(16);
-    assert_eq!(credit.available(), 16);
-    credit.release(4);
-    assert_eq!(credit.available(), 20);
-}
-
-#[test]
-fn race_first_open_wins_and_losers_are_known() {
-    let mut race = menura_core::Race::new(0, 1);
-    assert!(race.on_open(1), "first completed handshake wins");
-    assert_eq!(race.winner(), Some(1));
-    let mut race = menura_core::Race::new(0, 1);
-    assert!(race.on_open(1));
-    assert!(!race.on_open(0));
-    assert_eq!(race.winner(), Some(1));
-    assert_eq!(race.losers(), vec![0]);
 }
 
 #[test]

@@ -103,37 +103,3 @@ impl Pool {
         }
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Race {
-    ids: [u8; 2],
-    winner: Option<u8>,
-}
-
-impl Race {
-    pub const fn new(a: u8, b: u8) -> Self {
-        Self {
-            ids: [a, b],
-            winner: None,
-        }
-    }
-
-    pub fn on_open(&mut self, id: u8) -> bool {
-        if self.winner.is_none() && self.ids.contains(&id) {
-            self.winner = Some(id);
-        }
-        self.winner == Some(id)
-    }
-
-    pub const fn winner(&self) -> Option<u8> {
-        self.winner
-    }
-
-    pub fn losers(&self) -> Vec<u8> {
-        self.ids
-            .iter()
-            .copied()
-            .filter(|id| Some(*id) != self.winner)
-            .collect()
-    }
-}

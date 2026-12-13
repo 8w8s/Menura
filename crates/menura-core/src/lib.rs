@@ -2,7 +2,6 @@
 
 mod codec;
 mod ext;
-mod flow;
 mod frame;
 mod meter;
 mod pool;
@@ -20,12 +19,11 @@ pub use ext::{
     EXT_PASSWORD, EXT_PICKING, EXT_PRIORITY, EXT_RACING, EXT_RESUME, EXT_STREAM_OPEN, EXT_UDP,
     MENURA_SUBPROTOCOL,
 };
-pub use flow::ByteCredit;
 pub use frame::decode as decode_ext_packet;
 pub use frame::{
     decode_batch, encode_batch, ExtPacket, Priority, ResumeEntry, TYPE_PING, TYPE_PONG,
     TYPE_PRIORITY, TYPE_RESUME, TYPE_WINDOW_UPDATE,
 };
 pub use meter::{ChannelStats, Meter, StreamStats};
-pub use pool::{Channel, Pool, Race, DEFAULT_CHANNELS, MAX_CHANNELS};
+pub use pool::{Channel, Pool, DEFAULT_CHANNELS, MAX_CHANNELS};
 pub use stream::StreamState;
