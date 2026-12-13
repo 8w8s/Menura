@@ -26,6 +26,12 @@ struct StreamSlot {
     id: StreamId,
     origin: String,
     credit: u32,
+    /// Bytes received and not yet handed to the application.
+    pending: Vec<u8>,
+    /// Bytes received on this stream, which is the resume offset.
+    offset: u64,
+    /// Bytes handed to the relay on this stream.
+    sent: u64,
 }
 
 struct Inner {
@@ -134,6 +140,9 @@ impl MenuraClient {
                 id: stream,
                 origin,
                 credit: 0,
+                pending: Vec::new(),
+                offset: 0,
+                sent: 0,
             },
         );
         id
@@ -157,12 +166,45 @@ impl MenuraClient {
         let Some((id, channel)) = route_of(&mut inner, stream) else {
             return;
         };
+        if let Some(slot) = inner.streams.get_mut(&stream) {
+            slot.sent += data.len() as u64;
+        }
         let packet = Packet::Data {
             stream: id,
             payload: data,
         }
         .encode();
         inner.emit(channel, packet);
+    }
+
+    /// Drains everything received on the stream and returns it.
+    ///
+    /// With flow control negotiated the returned length is also returned to the
+    /// relay as window credit, so reading is what keeps the stream moving. Not
+    /// reading a stream leaves at most one window of bytes buffered here.
+    pub fn read(&self, stream: u32) -> Vec<u8> {
+        let mut inner = self.inner.borrow_mut();
+        let Some((id, origin, bytes)) = inner.streams.get_mut(&stream).map(|slot| {
+            (
+                slot.id,
+                slot.origin.clone(),
+                std::mem::take(&mut slot.pending),
+            )
+        }) else {
+            return Vec::new();
+        };
+        if bytes.is_empty() || !inner.negotiated.has(MenuraExt::Flow) {
+            return bytes;
+        }
+        if let Some(channel) = inner.pool.pick(&origin) {
+            let update = ExtPacket::WindowUpdate {
+                stream: id,
+                credit: bytes.len() as u32,
+            }
+            .encode();
+            inner.emit(channel, update);
+        }
+        bytes
     }
 
     pub fn close_stream(&self, stream: u32) {
@@ -211,8 +253,8 @@ impl MenuraClient {
             .values()
             .map(|slot| ResumeEntry {
                 stream: slot.id,
-                recv_offset: 0,
-                send_offset: 0,
+                recv_offset: slot.offset,
+                send_offset: slot.sent,
             })
             .collect();
         let Some(channel) = inner.pool.best() else {
@@ -378,6 +420,10 @@ fn handle_frame(inner: &mut Inner, frame: &[u8]) {
             ));
         }
         Ok(Packet::Data { stream, payload }) => {
+            if let Some(slot) = inner.streams.get_mut(&stream.0) {
+                slot.pending.extend_from_slice(payload);
+                slot.offset += payload.len() as u64;
+            }
             inner.notify(format!(
                 "{{\"kind\":\"data\",\"stream\":{},\"len\":{}}}",
                 stream.0,

@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/menura-core", "crates/menura-server", "crates/menura-client"]
+members = [
+    "crates/menura-core",
+    "crates/menura-server",
+    "crates/menura-client",
+    "crates/menura-bench",
+]
 resolver = "2"
 
 [workspace.package]
