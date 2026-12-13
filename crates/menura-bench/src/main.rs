@@ -3,7 +3,9 @@
 //! Run: cargo run -p menura-bench --release
 //!      cargo run -p menura-bench --release -- --soak 300
 
+use std::collections::HashMap;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -60,13 +62,19 @@ async fn echo_upstream() -> u16 {
     port
 }
 
-async fn relay() -> u16 {
+async fn relay_config(max_streams: usize, window_bytes: u32) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
     let port = listener.local_addr().expect("addr").port();
     let mut config = Config::test_default();
     config.password = None;
+    config.max_streams = max_streams;
+    config.window_bytes = window_bytes;
     tokio::spawn(menura_server::run(listener, config));
     port
+}
+
+async fn relay() -> u16 {
+    relay_config(16, 64 * 1024).await
 }
 
 async fn connect(port: u16, protocols: &str) -> Client {
@@ -355,6 +363,7 @@ async fn send_frame(ws: &mut Client, packet: Vec<u8>, batched: bool) {
 async fn fetch_one(
     ws: &mut Client,
     host: &str,
+    port: u16,
     path: &str,
     batched: bool,
     flow: bool,
@@ -363,7 +372,7 @@ async fn fetch_one(
     let connect = Packet::Connect {
         stream: StreamId(stream),
         kind: StreamType::Tcp,
-        port: 80,
+        port,
         hostname: host,
     }
     .encode();
@@ -464,7 +473,7 @@ async fn fetch_bench() {
             let mut last_body = Vec::new();
             for _ in 0..repeats {
                 let (first, done, body) =
-                    fetch_one(&mut ws, host, path, batched, flow, stream).await;
+                    fetch_one(&mut ws, host, 80, path, batched, flow, stream).await;
                 stream += 1;
                 bytes = body.len();
                 last_body = body.clone();
@@ -500,6 +509,242 @@ async fn fetch_bench() {
             *ttfb as f64 / 1000.0,
             *total as f64 / 1000.0
         );
+    }
+}
+
+/// A local image origin: one HTML page plus `count` images of realistic sizes,
+/// plain HTTP/1.0 on loopback. Every public image host redirects to https now and
+/// the tunnel is a plain TCP door without TLS, so the bytes have to come from
+/// here; what is measured is still the real relay and the real client path.
+async fn image_origin(count: usize) -> (u16, Vec<usize>) {
+    let sizes: Vec<usize> = (0..count)
+        .map(|index| 8 * 1024 + ((index * 7919) % 96) * 1024)
+        .collect();
+    let images: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|size| {
+            let mut body = Vec::with_capacity(*size);
+            body.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0]);
+            let mut state = 0x9e37_79b9u32 ^ *size as u32;
+            while body.len() < *size {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                body.push((state & 0xff) as u8);
+            }
+            body
+        })
+        .collect();
+    let page = format!(
+        "<html><head><title>gallery</title></head><body>{}</body></html>",
+        (0..count)
+            .map(|index| format!("<img src=\"/img/{index}.jpg\">"))
+            .collect::<String>()
+    )
+    .into_bytes();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind image origin");
+    let port = listener.local_addr().expect("addr").port();
+    let images = Arc::new(images);
+    let page = Arc::new(page);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let images = images.clone();
+            let page = page.clone();
+            tokio::spawn(async move {
+                let _ = socket.set_nodelay(true);
+                let mut request = [0u8; 2048];
+                let Ok(read) = socket.read(&mut request).await else {
+                    return;
+                };
+                let text = String::from_utf8_lossy(&request[..read]).to_string();
+                let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let found = path
+                    .strip_prefix("/img/")
+                    .and_then(|rest| rest.strip_suffix(".jpg"))
+                    .and_then(|digits| digits.parse::<usize>().ok())
+                    .filter(|index| *index < images.len());
+                let (body, kind): (&[u8], &str) = match found {
+                    Some(index) => (images[index].as_slice(), "image/jpeg"),
+                    None => (page.as_slice(), "text/html"),
+                };
+                let header = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = socket.write_all(body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (port, sizes)
+}
+
+/// A response is good when it starts with HTTP/1., carries a Content-Length, and
+/// exactly that many body bytes arrived. That is the oracle: no byte missing, no
+/// byte doubled, no truncated image.
+fn response_ok(head: &[u8], got: usize) -> bool {
+    if !head.starts_with(b"HTTP/1.") {
+        return false;
+    }
+    let Some(end) = head.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&head[..end]).to_ascii_lowercase();
+    let declared = text.lines().find_map(|line| {
+        line.strip_prefix("content-length:")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    });
+    matches!(declared, Some(length) if got == end + 4 + length)
+}
+
+/// Fetches every path over one websocket, up to `concurrency` streams in flight,
+/// the way a browser pulls a gallery. Returns wall time and per object times.
+async fn fetch_gallery(
+    ws: &mut Client,
+    origin: u16,
+    paths: &[String],
+    concurrency: usize,
+    batched: bool,
+    flow: bool,
+    first_stream: u32,
+) -> (Duration, Vec<(u128, bool)>) {
+    let mut in_flight: HashMap<u32, usize> = HashMap::new();
+    let mut got = vec![0usize; paths.len()];
+    let mut head: Vec<Vec<u8>> = vec![Vec::new(); paths.len()];
+    let mut started = vec![Instant::now(); paths.len()];
+    let mut result: Vec<Option<(u128, bool)>> = vec![None; paths.len()];
+    let mut next_path = 0usize;
+    let mut next_stream = first_stream;
+    let start = Instant::now();
+    while result.iter().any(|slot| slot.is_none()) {
+        while in_flight.len() < concurrency && next_path < paths.len() {
+            let id = next_stream;
+            next_stream += 1;
+            let connect = Packet::Connect {
+                stream: StreamId(id),
+                kind: StreamType::Tcp,
+                port: origin,
+                hostname: "127.0.0.1",
+            }
+            .encode();
+            send_frame(ws, connect, batched).await;
+            let request = format!(
+                "GET {} HTTP/1.0\r\nHost: images\r\nUser-Agent: menura-bench\r\nConnection: close\r\n\r\n",
+                paths[next_path]
+            );
+            let payload = Packet::Data {
+                stream: StreamId(id),
+                payload: request.as_bytes(),
+            }
+            .encode();
+            send_frame(ws, payload, batched).await;
+            started[next_path] = Instant::now();
+            in_flight.insert(id, next_path);
+            next_path += 1;
+        }
+        let frame = next_binary_within(ws, 30).await;
+        let packets: Vec<&[u8]> = if batched {
+            decode_batch(&frame).unwrap_or_default()
+        } else {
+            vec![&frame[..]]
+        };
+        for packet in packets {
+            match decode(packet) {
+                Ok(Packet::Data { stream, payload }) => {
+                    let Some(&index) = in_flight.get(&stream.0) else {
+                        continue;
+                    };
+                    if head[index].len() < 256 {
+                        head[index].extend_from_slice(payload);
+                    }
+                    got[index] += payload.len();
+                    if flow && !payload.is_empty() {
+                        let update = ExtPacket::WindowUpdate {
+                            stream,
+                            credit: payload.len() as u32,
+                        }
+                        .encode();
+                        send_frame(ws, update, batched).await;
+                    }
+                }
+                Ok(Packet::Close { stream, .. }) => {
+                    if let Some(index) = in_flight.remove(&stream.0) {
+                        result[index] = Some((
+                            started[index].elapsed().as_micros(),
+                            response_ok(&head[index], got[index]),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (start.elapsed(), result.into_iter().flatten().collect())
+}
+
+/// A page with 48 images, browser-like concurrency, stock WISP against the full
+/// extension set, same relay, same origin, same bytes.
+async fn image_bench() {
+    let count = 48usize;
+    let (origin, sizes) = image_origin(count).await;
+    let paths: Vec<String> = (0..count)
+        .map(|index| format!("/img/{index}.jpg"))
+        .collect();
+    let total: usize = sizes.iter().sum();
+    let port = relay_config(256, 256 * 1024).await;
+    println!(
+        "image page, one relay on 127.0.0.1:{port}, {count} local images ({:.2} MiB, 8 to 103 KiB each), HTTP/1.0 through the tunnel",
+        total as f64 / (1024.0 * 1024.0)
+    );
+    println!("mode    streams   page ms   wall ms   p50 obj ms   ok");
+    for concurrency in [6usize, 24] {
+        for (mode, protocols, extensions) in [
+            ("wisp", "wisp", MenuraExtensions::none()),
+            ("menura", "wisp,wisp+menura", MenuraExtensions::all()),
+        ] {
+            let mut ws = connect(port, protocols).await;
+            let _ = next_binary(&mut ws).await;
+            let info = client_extensions(extensions, false, None);
+            let info_packet = Packet::Info {
+                major: 2,
+                minor: 1,
+                extensions: &info,
+            }
+            .encode();
+            ws.send(Message::Binary(info_packet)).await.expect("info");
+            let _ = next_binary(&mut ws).await;
+            let batched = extensions.has(MenuraExt::Batch);
+            let flow = extensions.has(MenuraExt::Flow);
+            let (_, page_done, page) =
+                fetch_one(&mut ws, "127.0.0.1", origin, "/", batched, flow, 1).await;
+            assert!(
+                page.ends_with(b"</body></html>")
+                    && page.windows(4).filter(|window| *window == b"<img").count() == count,
+                "{mode} did not get the page, got {} bytes",
+                page.len()
+            );
+            let (wall, objects) =
+                fetch_gallery(&mut ws, origin, &paths, concurrency, batched, flow, 100).await;
+            let ok = objects.iter().filter(|(_, good)| *good).count();
+            let mut times: Vec<u128> = objects.iter().map(|(micros, _)| *micros).collect();
+            let p50 = median(&mut times);
+            println!(
+                "{mode:<7} {concurrency:>7} {:>9.1} {:>9.1} {:>12.1} {ok}/{count}",
+                page_done.as_secs_f64() * 1000.0,
+                wall.as_secs_f64() * 1000.0,
+                p50 as f64 / 1000.0
+            );
+            assert_eq!(ok, count, "{mode} at {concurrency} streams damaged images");
+            let _ = ws.close(None).await;
+        }
     }
 }
 
@@ -574,6 +819,10 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--fetch") {
         fetch_bench().await;
+        return;
+    }
+    if args.iter().any(|arg| arg == "--images") {
+        image_bench().await;
         return;
     }
     if let Some(index) = args.iter().position(|arg| arg == "--soak") {
