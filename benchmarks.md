@@ -226,6 +226,71 @@ in both directions, about 206 MiB/s sustained. RSS settles at 5400 KiB in the fi
 minute and does not move afterwards: the 880 KiB delta is allocator warm up. No
 stream leak, no replay buffer creep, no send window creep.
 
+## After the hardening round
+
+The relay now grows the read buffer to 64 KiB, replays from a ring buffer instead of
+a per byte deque, and reads the upstream through it. Same host, same harness, four
+runs of the default bench, 16 KiB frames, 32 MiB each way, echo upstream on loopback:
+
+| Run | stock | batch | flow | menura |
+| --- | --- | --- | --- | --- |
+| 1 | 178.5 | 174.7 | 171.4 | 146.1 |
+| 2 | 164.4 | 157.2 | 150.6 | 159.2 |
+| 3 | 174.0 | 164.8 | 154.4 | 145.3 |
+| 4 | 151.9 | 168.6 | 152.7 | 122.8 |
+| median | 169.2 | 166.7 | 153.6 | 145.7 |
+
+Reading it plainly: on a zero latency loopback echo the extension set costs about 14
+percent, and flow credit alone is most of it, because the bench client acknowledges
+every received frame the way a real client does. That is the price of the back
+pressure, and it is paid per frame, not per byte. 145 MiB/s both ways is still
+1.2 Gbit/s through a Rust relay on a shared host. Where the extension set is meant to
+win is loss and RTT, and the netem section above is the only place that is measured.
+
+Gallery page, 48 images (2.55 MiB, 8 to 103 KiB each), HTTP/1.0 through the tunnel,
+one relay on loopback:
+
+| Mode | Streams | page ms | wall ms | p50 object ms | ok |
+| --- | --- | --- | --- | --- | --- |
+| wisp | 6 | 0.4 | 17.9 | 1.6 | 48/48 |
+| menura | 6 | 0.4 | 18.6 | 1.5 | 48/48 |
+| wisp | 24 | 0.3 | 15.6 | 8.2 | 48/48 |
+| menura | 24 | 0.3 | 14.9 | 7.0 | 48/48 |
+
+Both modes finish all 48 objects in about 15 ms because the images are local and the
+tunnel is loopback. This measures the protocol, not a network path.
+
+Independent stock client, `tools/jsclient.cjs`, 8 MiB each way:
+
+| Client | MiB/s both ways | p50 us | p99 us |
+| --- | --- | --- | --- |
+| node, stock WISP 2.1 | 59.4 | 169 | 3348 |
+
+Lower than the 96 MiB/s run from the earlier round on the same client: the sprite was
+running builds and other benches at the same time. The number to trust is the pair
+measured back to back on a quiet host, and on this host that spread is 60 to 112.
+
+## Stock relays, live
+
+`tools/wispcheck.mjs` runs one complete stock exchange (INFO, CONNECT, CONTINUE,
+DATA, bytes back for `GET / HTTP/1.0` on example.com) and prints a line per relay.
+Measured from the build host:
+
+| Relay | ms | Result |
+| --- | --- | --- |
+| `ws://127.0.0.1:8792/wisp` (this relay) | 99 | ok, 888 B |
+| `wss://anura.pro/` | 414 | ok, 889 B |
+| `wss://wisp.mercuryworkshop.org/` | 44 | connect failed |
+| `wss://wisp.mercurywork.shop/` | 257 | connect failed |
+| `wss://wisp.mint.lgbt/` | 174 | connect failed |
+
+So a stock client gets the same 888 bytes of example.com out of a public stock relay
+and out of this one. The three failures are dead endpoints, not protocol mismatches:
+the websocket never opened. The first version of the checker expected SERVER_INFO as
+0x03 and CONTINUE as 0x05, which is backwards, and every relay "failed" until the
+frame ids were read from spec.md again. Worth remembering: a compatibility harness
+with the wrong constants produces confident nonsense.
+
 ## What the benches caught
 
 Flow mode first measured 0.7 MiB/s, p50 44 ms, on loopback. Not a deadlock: the

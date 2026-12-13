@@ -56,6 +56,12 @@ invalid info, 0x42 unreachable, 0x48 blocked, 0x49 throttled, 0xc0 bad
 credentials, 0xc1 bad signature, 0xc2 auth required. Unknown reason bytes are
 preserved verbatim.
 
+0x48 blocked means the relay declined the target on policy grounds, for example a
+CONNECT to a loopback, private or otherwise non public address, or to a port the
+operator did not allow. It is sent instead of a TCP attempt, and the client must
+treat it as final for that stream: retrying the same host and port on the same
+relay is pointless.
+
 ## 4. Extension entries
 
 INFO carries a sequence of extension entries:

@@ -54,7 +54,38 @@ value that is not 64 hex characters stops the relay at startup instead of
 quietly starting without key auth),
 `MENURA_MOTD`, `MENURA_BUFFER_PACKETS` (64), `MENURA_WINDOW_BYTES` (262144),
 `MENURA_MAX_STREAMS` (256), `MENURA_RESUME_TTL_SECS` (30),
-`MENURA_DISABLE_EXTENSIONS` (advertise stock only).
+`MENURA_DISABLE_EXTENSIONS` (advertise stock only), `MENURA_EGRESS_ALLOW`
+(comma separated CIDRs added to the default), `MENURA_EGRESS_OPEN` (no egress
+check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
+`host:port` for the metrics listener), `MENURA_HANDSHAKE_TIMEOUT_SECS` (10),
+`MENURA_MAX_FRAME_BYTES` (8388608).
+
+## Hardening and operations
+
+- Egress is deny by default: a CONNECT target that resolves to a loopback,
+  private, link local, CGNAT, multicast, documentation or otherwise non public
+  address gets CLOSE 0x48 and the connection is counted as blocked. Add ranges
+  with `MENURA_EGRESS_ALLOW`, for example `127.0.0.1/32` when the upstream is a
+  local test server. The check runs on the addresses the DNS answer returned, so
+  a hostname that resolves to a private address is blocked too.
+- One relay on loopback blocks the loopback echo the benchmarks use, which is
+  why `tools/jsclient.cjs` needs `MENURA_EGRESS_ALLOW=127.0.0.1/32`.
+- `MENURA_METRICS_ADDR` serves Prometheus text on `GET /metrics`:
+  `menura_connections_total`, `menura_connections_active`,
+  `menura_streams_total`, `menura_bytes_from_clients`, `menura_bytes_to_clients`,
+  `menura_resumes`, `menura_auth_rejections`, `menura_egress_blocks`,
+  `menura_uptime_seconds`.
+- A v1 client on a relay that has any credential configured is refused instead
+  of being upgraded to an unauthenticated stream. Before this round the check
+  only looked at `MENURA_PASSWORD`, so a key only relay opened v1 streams for
+  anybody. `crates/menura-server/tests/hardening.rs` holds that regression test.
+- A connection that has not sent INFO within `MENURA_HANDSHAKE_TIMEOUT_SECS` is
+  dropped, and a websocket frame larger than `MENURA_MAX_FRAME_BYTES` is refused
+  by the websocket layer before it is buffered.
+- SIGTERM or ctrl-c stops accepting, tells every session to finish, and waits up
+  to five seconds for the active connection count to reach zero. It cannot keep
+  an upstream socket alive across a restart: resume covers a lost websocket, not
+  a lost process.
 
 ## End to end run
 
@@ -79,6 +110,13 @@ the second, one mid transfer reconnect in the first run.
 `tools/jsclient.cjs` is a second, independent client: about 150 lines of plain
 node that speak stock WISP 2.1 with no shared code, used to check the relay
 throughput against something other than the Rust harness.
+
+`tools/wispcheck.mjs` does one complete stock exchange (INFO, CONNECT, CONTINUE,
+DATA, bytes back) against the local relay and against every public WISP relay
+that answers, one line per relay. `tools/gate.sh` is the gate in one command:
+fmt, clippy with `-D warnings`, the workspace tests and the wasm build.
+
+    node tools/wispcheck.mjs ws://127.0.0.1:8080/wisp
 
 Requires node 22 or newer for a global `WebSocket`, which is what stands in for
 the browser here. The wasm module, the relay, the websocket and the upstream
@@ -130,6 +168,11 @@ socket are all real; only the page and the service worker are absent.
 | Channel pool, racing, RTT picking | done and tested in core |
 | Batching, flow credit, priority lanes | done, covered by server tests and the e2e run |
 | Metering, JSON-lines diag | ids negotiated, no counters shipped |
+| Egress policy, deny by default | done, 9 unit tests, CLOSE 0x48 |
+| Metrics endpoint, Prometheus text | done, counters move with traffic |
+| Handshake deadline, frame cap, auth fail-fast | done, 7 hardening tests |
+| Graceful drain on SIGTERM | done, 5 s bounded |
+| Stock relay comparison, live | done, `tools/wispcheck.mjs` against `anura.pro` |
 | wasm client | builds, driven end to end from node, resumes mid transfer with no byte loss |
 | Benchmarks | codec, batch, throughput, latency, 180 s soak, see benchmarks.md |
 | Comparison against a JavaScript client | done against a stock node client, see benchmarks.md |
@@ -154,9 +197,9 @@ socket are all real; only the page and the service worker are absent.
 - An ack means the relay wrote the bytes to the origin socket, not that the
   origin read them. A relay crash still loses the stream; resume covers network
   loss and connection replacement.
-- No egress policy: the relay connects wherever a client asks, including private
-  ranges and loopback of the relay host. Deployments need their own network
-  policy in front of it.
+- The egress policy is a connect time filter, not a sandbox: it checks the
+  address it is about to dial and it does not stop an upstream from redirecting
+  or proxying further. It has no per client allowlist.
 - No global connection cap or rate limit. `MENURA_MAX_STREAMS` is per
   connection; a client that opens many connections is not slowed down.
 - Throughput and latency numbers are loopback, plus one run at 40 ms RTT and
