@@ -1,6 +1,6 @@
 //! Menura extension packets (0x06 and up) and the batch envelope.
 
-use crate::codec::{CodecError, StreamId};
+use crate::codec::{CloseReason, CodecError, StreamId};
 
 pub const TYPE_WINDOW_UPDATE: u8 = 0x06;
 pub const TYPE_RESUME: u8 = 0x07;
@@ -8,6 +8,8 @@ pub const TYPE_PING: u8 = 0x08;
 pub const TYPE_PONG: u8 = 0x09;
 pub const TYPE_PRIORITY: u8 = 0x0a;
 pub const TYPE_RESUME_ACK: u8 = 0x0b;
+pub const TYPE_HALF_CLOSE: u8 = 0x0c;
+pub const TYPE_ABORT: u8 = 0x0d;
 
 const HEADER_LEN: usize = 5;
 const RESUME_ENTRY_LEN: usize = 20;
@@ -76,6 +78,18 @@ pub enum ExtPacket {
         stream: StreamId,
         class: Priority,
     },
+    /// No more DATA follows on this stream. Stock WISP ends a request body by
+    /// closing the whole stream, which takes the response half with it; this
+    /// says it without losing the connection, so the origin sees EOF and its
+    /// answer still arrives.
+    HalfClose {
+        stream: StreamId,
+    },
+    /// Cancel the stream now. The websocket and every other stream stay up.
+    Abort {
+        stream: StreamId,
+        reason: CloseReason,
+    },
 }
 
 impl ExtPacket {
@@ -87,6 +101,8 @@ impl ExtPacket {
             Self::Pong { .. } => (TYPE_PONG, StreamId::HANDSHAKE),
             Self::Ack { stream, .. } => (TYPE_RESUME_ACK, *stream),
             Self::Priority { stream, .. } => (TYPE_PRIORITY, *stream),
+            Self::HalfClose { stream } => (TYPE_HALF_CLOSE, *stream),
+            Self::Abort { stream, .. } => (TYPE_ABORT, *stream),
         };
         let mut out = Vec::with_capacity(HEADER_LEN + RESUME_ENTRY_LEN);
         out.push(packet_type);
@@ -105,6 +121,8 @@ impl ExtPacket {
             }
             Self::Ack { applied, .. } => out.extend_from_slice(&applied.to_le_bytes()),
             Self::Priority { class, .. } => out.push(class.to_u8()),
+            Self::HalfClose { .. } => {}
+            Self::Abort { reason, .. } => out.push(reason.to_u8()),
         }
         out
     }
@@ -157,6 +175,11 @@ pub fn decode(buf: &[u8]) -> Result<ExtPacket, CodecError> {
         TYPE_PRIORITY => ExtPacket::Priority {
             stream,
             class: Priority::from_u8(*body.first().ok_or(CodecError::Truncated)?),
+        },
+        TYPE_HALF_CLOSE => ExtPacket::HalfClose { stream },
+        TYPE_ABORT => ExtPacket::Abort {
+            stream,
+            reason: CloseReason::from_u8(*body.first().ok_or(CodecError::Truncated)?),
         },
         other => return Err(CodecError::UnknownPacketType(other)),
     };

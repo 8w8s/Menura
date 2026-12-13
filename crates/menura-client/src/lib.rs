@@ -49,6 +49,9 @@ struct StreamSlot {
     credit: u32,
     /// Bytes received and not yet handed to the application.
     pending: Vec<u8>,
+    /// True once the relay answered CONTINUE, which is when the stream has a
+    /// credit window. Before that, writes are only legal under NATIVE.
+    opened: bool,
     /// Bytes received on this stream, which is the resume offset.
     offset: u64,
     /// Bytes handed to the relay on this stream.
@@ -254,6 +257,7 @@ impl MenuraClient {
                 channel,
                 credit: 0,
                 pending: Vec::new(),
+                opened: false,
                 offset: 0,
                 sent: 0,
                 acked: 0,
@@ -288,25 +292,79 @@ impl MenuraClient {
     /// is gone, or the send window is full. The caller must not treat that as
     /// sent. Retry after the next `open` event, which is also when the stream is
     /// resumed with everything the relay has not acknowledged.
+    /// No more bytes will be written on this stream.
+    ///
+    /// With NATIVE negotiated the relay half-closes the origin socket and
+    /// answers with the final applied offset, which is proof the request
+    /// reached the origin. Without it the only way to end a body is to close
+    /// the stream, and that takes the response half with it.
+    pub fn half_close(&self, stream: u32) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let Some((id, channel)) = inner
+            .streams
+            .get(&stream)
+            .map(|slot| (slot.id, slot.channel))
+        else {
+            return false;
+        };
+        if !inner
+            .channels
+            .get(channel as usize)
+            .is_some_and(|entry| entry.open)
+        {
+            return false;
+        }
+        inner.emit(channel, ExtPacket::HalfClose { stream: id }.encode())
+    }
+
+    /// Cancels a stream now. The websocket and every other stream stay up, so a
+    /// page that aborts one request does not lose the rest.
+    pub fn abort(&self, stream: u32, reason: u8) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let Some((id, channel)) = inner
+            .streams
+            .get(&stream)
+            .map(|slot| (slot.id, slot.channel))
+        else {
+            return false;
+        };
+        if !inner
+            .channels
+            .get(channel as usize)
+            .is_some_and(|entry| entry.open)
+        {
+            return false;
+        }
+        inner.emit(
+            channel,
+            ExtPacket::Abort {
+                stream: id,
+                reason: CloseReason::from_u8(reason),
+            }
+            .encode(),
+        )
+    }
+
     pub fn send(&self, stream: u32, data: &[u8]) -> bool {
         let mut inner = self.inner.borrow_mut();
-        let Some((id, channel, closed, room)) = inner.streams.get(&stream).map(|slot| {
+        let Some((id, channel, closed, opened, room)) = inner.streams.get(&stream).map(|slot| {
             (
                 slot.id,
                 slot.channel,
                 slot.closed.is_some(),
+                slot.opened,
                 slot.out.len() + data.len() <= SEND_WINDOW,
             )
         }) else {
             return false;
         };
-        if closed
-            || !room
-            || !inner
-                .channels
-                .get(channel as usize)
-                .is_some_and(|entry| entry.open)
-        {
+        let channel_state = inner.channels.get(channel as usize);
+        let live = channel_state.is_some_and(|entry| entry.open);
+        // Before CONTINUE the stream has no credit. Only a relay that negotiated
+        // NATIVE promised to take the bytes anyway, so a stock relay never sees
+        // a DATA frame it did not ask for.
+        let early_ok = channel_state.is_some_and(|entry| entry.negotiated.has(MenuraExt::Native));
+        if closed || !room || !live || (!opened && !early_ok) {
             return false;
         }
         let packet = Packet::Data {
@@ -661,6 +719,7 @@ fn handle_frame(inner: &mut Inner, channel: u8, frame: &[u8]) {
         }) => {
             if let Some(slot) = inner.streams.get_mut(&stream.0) {
                 slot.credit = buffer_remaining;
+                slot.opened = true;
             }
             inner.notify(format!(
                 "{{\"kind\":\"continue\",\"stream\":{},\"buffer\":{buffer_remaining}}}",

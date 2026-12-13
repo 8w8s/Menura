@@ -70,6 +70,8 @@ struct State {
     next_epoch: u64,
     batch: bool,
     flow: bool,
+    /// NATIVE negotiated: request bytes may arrive before CONTINUE.
+    native: bool,
     buffer_packets: u32,
     window_bytes: u32,
     max_streams: usize,
@@ -102,6 +104,7 @@ impl SessionShared {
                 next_epoch: 1,
                 batch: menura.has(MenuraExt::Batch),
                 flow: menura.has(MenuraExt::Flow),
+                native: menura.has(MenuraExt::Native),
                 buffer_packets: config.buffer_packets,
                 window_bytes: config.window_bytes,
                 max_streams: config.max_streams,
@@ -145,6 +148,12 @@ impl SessionShared {
     }
 
     pub async fn on_stream_open(&self, id: StreamId, window: u32, flow: bool) {
+        {
+            let state = self.state.lock().await;
+            if let Some(handle) = state.streams.get(&id.0) {
+                handle.early.mark_opened();
+            }
+        }
         let lane = self.lane_of(id).await;
         let buffer_packets = self.state.lock().await.buffer_packets;
         let opened = Packet::Continue {
@@ -317,6 +326,23 @@ fn token_from(extensions: &[u8]) -> Option<[u8; RESUME_TOKEN_LEN]> {
     let mut token = [0u8; RESUME_TOKEN_LEN];
     token.copy_from_slice(entry.metadata);
     Some(token)
+}
+
+/// Drops one stream and tells the client why, leaving the connection alone.
+///
+/// Used for the early data rules: a client that writes before CONTINUE without
+/// NATIVE, or past the early budget, loses that stream, not the session.
+async fn close_stream(shared: &Arc<SessionShared>, stream: StreamId, reason: CloseReason) {
+    let stopped = {
+        let mut state = shared.state.lock().await;
+        state.streams.remove(&stream.0).map(|handle| handle.cmd)
+    };
+    if let Some(command) = stopped {
+        let _ = command.try_send(StreamCmd::Close);
+    }
+    shared
+        .enqueue_system(Packet::Close { stream, reason }.encode())
+        .await;
 }
 
 async fn protocol_error(session: &Option<Arc<SessionShared>>, reason: CloseReason) {
@@ -643,6 +669,7 @@ pub async fn serve(
                     };
                     let (command, receiver) = mpsc::channel(64);
                     let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));
+                    let early = Arc::new(stream::Early::default());
                     let epoch = {
                         let mut state = shared.state.lock().await;
                         // A reused stream id replaces the old stream. Stop the
@@ -657,6 +684,7 @@ pub async fn serve(
                             stream.0,
                             StreamHandle {
                                 cmd: command,
+                                early: early.clone(),
                                 priority: Priority::Other,
                                 offsets: offsets.clone(),
                                 epoch,
@@ -670,14 +698,37 @@ pub async fn serve(
                     let Some(shared) = session.clone() else {
                         continue;
                     };
-                    let command = {
+                    let (native, handle) = {
                         let state = shared.state.lock().await;
-                        state
-                            .streams
-                            .get(&stream.0)
-                            .map(|handle| handle.cmd.clone())
+                        (
+                            state.native,
+                            state
+                                .streams
+                                .get(&stream.0)
+                                .map(|handle| (handle.cmd.clone(), handle.early.clone())),
+                        )
                     };
-                    if let Some(command) = command {
+                    let Some((command, early)) = handle else {
+                        continue;
+                    };
+                    if !early.opened() {
+                        // Before CONTINUE the stream has no credit to spend, so
+                        // only a client that asked for NATIVE may write here and
+                        // only inside the early budget. Anything else would let
+                        // a connection queue bytes the origin never asked for.
+                        if !native {
+                            close_stream(&shared, stream, CloseReason::ClientError).await;
+                            continue;
+                        }
+                        if !early.admit(payload.len()) {
+                            close_stream(&shared, stream, CloseReason::Throttled).await;
+                            continue;
+                        }
+                        if early.first() {
+                            Stats::add(&shared.stats().early_streams, 1);
+                        }
+                    }
+                    {
                         if command
                             .send(StreamCmd::Data(payload.to_vec()))
                             .await
@@ -723,6 +774,21 @@ pub async fn serve(
                             let mut state = shared.state.lock().await;
                             if let Some(handle) = state.streams.get_mut(&stream.0) {
                                 handle.priority = class;
+                            }
+                        }
+                        ExtPacket::HalfClose { stream } => {
+                            let state = shared.state.lock().await;
+                            if let Some(handle) = state.streams.get(&stream.0) {
+                                let _ = handle.cmd.try_send(StreamCmd::HalfClose);
+                            }
+                        }
+                        ExtPacket::Abort { stream, reason } => {
+                            // Leave the handle in place: the stream task removes
+                            // it and echoes CLOSE with the client's reason, which
+                            // is how the client learns the abort landed.
+                            let state = shared.state.lock().await;
+                            if let Some(handle) = state.streams.get(&stream.0) {
+                                let _ = handle.cmd.try_send(StreamCmd::Abort(reason));
                             }
                         }
                         ExtPacket::Resume { entries } => {

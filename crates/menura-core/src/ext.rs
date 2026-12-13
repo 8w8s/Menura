@@ -18,6 +18,8 @@ pub const EXT_METERING: u8 = 0x44;
 pub const EXT_DIAG: u8 = 0x45;
 pub const EXT_BATCH: u8 = 0x46;
 pub const EXT_FLOW: u8 = 0x47;
+/// NativeTransit lifecycle: HALF_CLOSE and ABORT on a live stream.
+pub const EXT_NATIVE: u8 = 0x48;
 
 pub const CLIENT_SUBPROTOCOLS: [&str; 2] = ["wisp", "wisp+menura"];
 pub const MENURA_SUBPROTOCOL: &str = "wisp+menura";
@@ -32,10 +34,11 @@ pub enum MenuraExt {
     Diag,
     Batch,
     Flow,
+    Native,
 }
 
 impl MenuraExt {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Racing,
         Self::Picking,
         Self::Priority,
@@ -44,6 +47,7 @@ impl MenuraExt {
         Self::Diag,
         Self::Batch,
         Self::Flow,
+        Self::Native,
     ];
 
     pub const fn id(self) -> u8 {
@@ -56,6 +60,7 @@ impl MenuraExt {
             Self::Diag => EXT_DIAG,
             Self::Batch => EXT_BATCH,
             Self::Flow => EXT_FLOW,
+            Self::Native => EXT_NATIVE,
         }
     }
 
@@ -69,6 +74,7 @@ impl MenuraExt {
             EXT_DIAG => Some(Self::Diag),
             EXT_BATCH => Some(Self::Batch),
             EXT_FLOW => Some(Self::Flow),
+            EXT_NATIVE => Some(Self::Native),
             _ => None,
         }
     }
@@ -87,6 +93,7 @@ impl MenuraExt {
             Self::Diag => "diag",
             Self::Batch => "batch",
             Self::Flow => "flow",
+            Self::Native => "native",
         }
     }
 }

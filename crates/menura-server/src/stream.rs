@@ -1,5 +1,6 @@
 //! Upstream socket tasks: byte accounting, credit, offsets.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,47 @@ const ACK_EVERY: u64 = 64 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 /// How many resolved addresses to try before giving up.
 const CONNECT_ATTEMPTS: usize = 4;
+/// Request bytes a client may hand over before the relay answers CONTINUE.
+///
+/// Without this the extension is a licence to queue unbounded bytes for a host
+/// that may never answer, and the command lane, not the origin, becomes the
+/// limit. 64 KiB is one full request for anything a browser opens.
+pub const EARLY_CAP: u64 = 64 * 1024;
+
+/// Tracks the bytes a stream accepted before CONTINUE went out.
+///
+/// Once CONTINUE is on the wire the ordinary credit rules apply and this stops
+/// counting, so the hot path is one relaxed load.
+#[derive(Debug, Default)]
+pub struct Early {
+    bytes: AtomicU64,
+    opened: AtomicBool,
+    counted: AtomicBool,
+}
+
+impl Early {
+    pub fn opened(&self) -> bool {
+        self.opened.load(Ordering::Relaxed)
+    }
+
+    /// Takes some bytes before CONTINUE. False means the budget is spent.
+    pub fn admit(&self, bytes: usize) -> bool {
+        if self.opened() {
+            return true;
+        }
+        let taken = self.bytes.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+        taken <= EARLY_CAP
+    }
+
+    /// True once per stream, so operators count streams rather than packets.
+    pub fn first(&self) -> bool {
+        !self.counted.swap(true, Ordering::Relaxed)
+    }
+
+    pub fn mark_opened(&self) {
+        self.opened.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug)]
 pub enum StreamCmd {
@@ -32,6 +74,11 @@ pub enum StreamCmd {
     /// Acknowledge what has been written upstream, once everything queued before
     /// this command is on the wire. That ordering makes the resend point exact.
     Ack,
+    /// No more request bytes: half-close the origin so it sees EOF, then answer
+    /// with the final applied offset. That answer is the delivery evidence.
+    HalfClose,
+    /// Stop now, with this reason.
+    Abort(CloseReason),
     Close,
 }
 
@@ -42,6 +89,7 @@ pub struct Offsets {
 
 pub struct StreamHandle {
     pub cmd: mpsc::Sender<StreamCmd>,
+    pub early: Arc<Early>,
     pub priority: Priority,
     pub offsets: Arc<Mutex<Offsets>>,
     /// Bumped on every CONNECT for this stream id. A task only reports a close
@@ -258,6 +306,22 @@ async fn run(
                     let applied = offsets.lock().await.send;
                     session.ack(spec.id, applied).await;
                 }
+                Some(StreamCmd::HalfClose) => {
+                    if writer.shutdown().await.is_err() {
+                        reason = CloseReason::NetworkError;
+                        closed = true;
+                    } else {
+                        // The origin has every request byte now: ack the exact
+                        // count before the response arrives, so the client can
+                        // tell "delivered" from "the socket died mid body".
+                        let applied = offsets.lock().await.send;
+                        session.ack(spec.id, applied).await;
+                    }
+                }
+                Some(StreamCmd::Abort(why)) => {
+                    reason = why;
+                    closed = true;
+                }
                 Some(StreamCmd::Replay(offset)) => {
                     let sent = offsets.lock().await.recv;
                     match replay_window(offset, sent, replay.len()) {
@@ -301,7 +365,32 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_credit, replay_window, Replay};
+    use super::{add_credit, replay_window, Early, Replay, EARLY_CAP};
+
+    #[test]
+    fn early_admits_up_to_the_cap_and_refuses_the_rest() {
+        let early = Early::default();
+        assert!(early.admit(EARLY_CAP as usize - 512));
+        assert!(early.admit(512));
+        assert!(!early.admit(1), "one byte past the cap has to be refused");
+        assert!(!early.opened());
+    }
+
+    #[test]
+    fn early_stops_policing_once_continue_went_out() {
+        let early = Early::default();
+        assert!(early.admit(1024));
+        early.mark_opened();
+        assert!(early.opened());
+        assert!(early.admit(EARLY_CAP as usize * 4));
+    }
+
+    #[test]
+    fn early_counts_one_stream_not_one_packet() {
+        let early = Early::default();
+        assert!(early.first());
+        assert!(!early.first());
+    }
 
     #[test]
     fn credit_cannot_grow_past_the_window() {

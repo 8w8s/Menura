@@ -98,7 +98,7 @@ fn menura_server_negotiates_all_extensions() {
         .expect("all required extensions supported");
     assert_eq!(negotiated.menura.bits(), MenuraExtensions::all().bits());
     assert_eq!(negotiated.version, (2, 1));
-    assert_eq!(negotiated.menura.names().len(), 8);
+    assert_eq!(negotiated.menura.names().len(), 9);
     let key = info.key.expect("key challenge advertised");
     assert!(key.required);
     assert_eq!(key.challenge, &challenge[..]);
@@ -116,9 +116,10 @@ fn client_extensions_layout() {
     let udp_only = client_extensions(MenuraExtensions::none(), true, None);
     assert_eq!(udp_only, vec![0x01, 0, 0, 0, 0]);
     let full = client_extensions(MenuraExtensions::all(), false, None);
-    assert_eq!(full.len(), 8 * 5);
+    assert_eq!(full.len(), 9 * 5);
     assert_eq!(&full[..5], &[0x40, 0, 0, 0, 0]);
     assert_eq!(&full[35..40], &[0x47, 0, 0, 0, 0]);
+    assert_eq!(&full[40..45], &[0x48, 0, 0, 0, 0]);
 }
 
 #[test]

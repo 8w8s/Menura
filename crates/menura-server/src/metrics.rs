@@ -24,6 +24,8 @@ pub struct Stats {
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
     pub resumes: AtomicU64,
+    /// Streams whose request bytes arrived before the relay answered CONTINUE.
+    pub early_streams: AtomicU64,
     pub rejects_auth: AtomicU64,
     pub blocked: AtomicU64,
 }
@@ -44,6 +46,7 @@ impl Stats {
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
             resumes: AtomicU64::new(0),
+            early_streams: AtomicU64::new(0),
             rejects_auth: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
         }
@@ -110,6 +113,12 @@ impl Stats {
             "Resume requests applied",
             "counter",
             Self::get(&self.resumes),
+        );
+        line(
+            "menura_early_streams",
+            "Streams whose request bytes arrived before CONTINUE",
+            "counter",
+            Self::get(&self.early_streams),
         );
         line(
             "menura_auth_rejections",

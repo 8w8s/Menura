@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use menura_core::{
-    client_extensions, decode, decode_batch, encode_batch, ExtPacket, MenuraExt, MenuraExtensions,
-    Packet, StreamId, StreamType,
+    client_extensions, decode, decode_batch, decode_ext_packet, encode_batch, ExtPacket, MenuraExt,
+    MenuraExtensions, Packet, StreamId, StreamType,
 };
 use menura_server::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -365,10 +365,11 @@ async fn fetch_one(
     host: &str,
     port: u16,
     path: &str,
-    batched: bool,
-    flow: bool,
+    wire: Wire,
     stream: u32,
 ) -> (Duration, Duration, Vec<u8>) {
+    let Wire { batched, flow, .. } = wire;
+    let pipeline = wire.early && !wire.serialize;
     let connect = Packet::Connect {
         stream: StreamId(stream),
         kind: StreamType::Tcp,
@@ -376,11 +377,17 @@ async fn fetch_one(
         hostname: host,
     }
     .encode();
+    // Everything below counts against the clock, so a client that can write
+    // before CONTINUE shows the round trip it actually saved.
+    let start = Instant::now();
     send_frame(ws, connect, batched).await;
     let request = format!(
         "GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: menura-bench\r\nConnection: close\r\n\r\n"
     );
-    let start = Instant::now();
+    if !pipeline {
+        // Stock shape: the relay opens the upstream only after CONTINUE.
+        wait_continue(ws, batched, stream).await;
+    }
     let payload = Packet::Data {
         stream: StreamId(stream),
         payload: request.as_bytes(),
@@ -431,6 +438,36 @@ async fn fetch_one(
     )
 }
 
+/// What this client negotiated, so one helper serves stock WISP and the full set.
+#[derive(Clone, Copy, Default)]
+struct Wire {
+    batched: bool,
+    flow: bool,
+    /// Allowed to write the request before CONTINUE (NATIVE).
+    early: bool,
+    /// Holds the request until CONTINUE, the stock shape.
+    serialize: bool,
+}
+
+/// Blocks until the relay lets the stream through.
+async fn wait_continue(ws: &mut Client, batched: bool, stream: u32) {
+    loop {
+        let frame = next_binary_within(ws, 30).await;
+        let packets: Vec<&[u8]> = if batched {
+            decode_batch(&frame).unwrap_or_default()
+        } else {
+            vec![&frame[..]]
+        };
+        for packet in packets {
+            if let Ok(Packet::Continue { stream: id, .. }) = decode(packet) {
+                if id.0 == stream {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// WISP against Menura, same relay, same sites, same machine.
 async fn fetch_bench() {
     let port = relay().await;
@@ -462,6 +499,7 @@ async fn fetch_bench() {
         let _ = next_binary(&mut ws).await;
         let batched = extensions.has(MenuraExt::Batch);
         let flow = extensions.has(MenuraExt::Flow);
+        let early = extensions.has(MenuraExt::Native);
         let mut stream = 1u32;
         let mut all_ttfb = Vec::new();
         let mut all_total = Vec::new();
@@ -472,8 +510,13 @@ async fn fetch_bench() {
             let mut ok = 0usize;
             let mut last_body = Vec::new();
             for _ in 0..repeats {
-                let (first, done, body) =
-                    fetch_one(&mut ws, host, 80, path, batched, flow, stream).await;
+                let wire = Wire {
+                    batched,
+                    flow,
+                    early,
+                    serialize: !early,
+                };
+                let (first, done, body) = fetch_one(&mut ws, host, 80, path, wire, stream).await;
                 stream += 1;
                 bytes = body.len();
                 last_body = body.clone();
@@ -612,10 +655,15 @@ async fn fetch_gallery(
     origin: u16,
     paths: &[String],
     concurrency: usize,
-    batched: bool,
-    flow: bool,
+    wire: Wire,
     first_stream: u32,
 ) -> (Duration, Vec<(u128, bool)>) {
+    let Wire {
+        batched,
+        flow,
+        serialize,
+        ..
+    } = wire;
     let mut in_flight: HashMap<u32, usize> = HashMap::new();
     let mut got = vec![0usize; paths.len()];
     let mut head: Vec<Vec<u8>> = vec![Vec::new(); paths.len()];
@@ -623,6 +671,10 @@ async fn fetch_gallery(
     let mut result: Vec<Option<(u128, bool)>> = vec![None; paths.len()];
     let mut next_path = 0usize;
     let mut next_stream = first_stream;
+    // Serialized mode keeps the request here until CONTINUE arrives, which is
+    // what a stock WISP client has to do. Pipelined mode sends it with the
+    // CONNECT under NATIVE, and that difference is the round trip under test.
+    let mut pending: HashMap<u32, String> = HashMap::new();
     let start = Instant::now();
     while result.iter().any(|slot| slot.is_none()) {
         while in_flight.len() < concurrency && next_path < paths.len() {
@@ -640,14 +692,18 @@ async fn fetch_gallery(
                 "GET {} HTTP/1.0\r\nHost: images\r\nUser-Agent: menura-bench\r\nConnection: close\r\n\r\n",
                 paths[next_path]
             );
-            let payload = Packet::Data {
-                stream: StreamId(id),
-                payload: request.as_bytes(),
-            }
-            .encode();
-            send_frame(ws, payload, batched).await;
-            started[next_path] = Instant::now();
             in_flight.insert(id, next_path);
+            started[next_path] = Instant::now();
+            if serialize {
+                pending.insert(id, request);
+            } else {
+                let payload = Packet::Data {
+                    stream: StreamId(id),
+                    payload: request.as_bytes(),
+                }
+                .encode();
+                send_frame(ws, payload, batched).await;
+            }
             next_path += 1;
         }
         let frame = next_binary_within(ws, 30).await;
@@ -674,6 +730,17 @@ async fn fetch_gallery(
                         .encode();
                         send_frame(ws, update, batched).await;
                     }
+                }
+                Ok(Packet::Continue { stream, .. }) => {
+                    let Some(request) = pending.remove(&stream.0) else {
+                        continue;
+                    };
+                    let payload = Packet::Data {
+                        stream,
+                        payload: request.as_bytes(),
+                    }
+                    .encode();
+                    send_frame(ws, payload, batched).await;
                 }
                 Ok(Packet::Close { stream, .. }) => {
                     if let Some(index) = in_flight.remove(&stream.0) {
@@ -704,6 +771,10 @@ async fn image_bench() {
         "image page, one relay on 127.0.0.1:{port}, {count} local images ({:.2} MiB, 8 to 103 KiB each), HTTP/1.0 through the tunnel",
         total as f64 / (1024.0 * 1024.0)
     );
+    let serialize = std::env::var("MENURA_SERIAL").is_ok();
+    if serialize {
+        println!("MENURA_SERIAL: requests wait for CONTINUE, the stock shape");
+    }
     println!("mode    streams   page ms   wall ms   p50 obj ms   ok");
     for concurrency in [6usize, 24] {
         for (mode, protocols, extensions) in [
@@ -723,8 +794,15 @@ async fn image_bench() {
             let _ = next_binary(&mut ws).await;
             let batched = extensions.has(MenuraExt::Batch);
             let flow = extensions.has(MenuraExt::Flow);
-            let (_, page_done, page) =
-                fetch_one(&mut ws, "127.0.0.1", origin, "/", batched, flow, 1).await;
+            // Only a NATIVE client may send the request before CONTINUE.
+            let early = !serialize && extensions.has(MenuraExt::Native);
+            let wire = Wire {
+                batched,
+                flow,
+                early,
+                serialize: !early,
+            };
+            let (_, page_done, page) = fetch_one(&mut ws, "127.0.0.1", origin, "/", wire, 1).await;
             assert!(
                 page.ends_with(b"</body></html>")
                     && page.windows(4).filter(|window| *window == b"<img").count() == count,
@@ -732,7 +810,7 @@ async fn image_bench() {
                 page.len()
             );
             let (wall, objects) =
-                fetch_gallery(&mut ws, origin, &paths, concurrency, batched, flow, 100).await;
+                fetch_gallery(&mut ws, origin, &paths, concurrency, wire, 100).await;
             let ok = objects.iter().filter(|(_, good)| *good).count();
             let mut times: Vec<u128> = objects.iter().map(|(micros, _)| *micros).collect();
             let p50 = median(&mut times);
@@ -814,6 +892,295 @@ async fn soak(seconds: u64) {
     );
 }
 
+/// Splits an incoming websocket frame into packets: batched if it parses as a
+/// batch, otherwise a single packet.
+fn split(frame: &[u8]) -> Vec<&[u8]> {
+    match decode(frame) {
+        Ok(_) => vec![frame],
+        Err(_) => decode_batch(frame).unwrap_or_default(),
+    }
+}
+
+/// Reads to EOF, answers with the byte count, closes. Proves a HALF_CLOSE
+/// reaches the origin as EOF while the response half keeps working.
+async fn eof_origin() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind eof");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 16 * 1024];
+                let mut total = 0usize;
+                loop {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) => break,
+                        Ok(read) => total += read,
+                        Err(_) => return,
+                    }
+                }
+                let _ = socket.write_all(total.to_string().as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// One byte every 50 ms and never finished: only an abort stops it.
+async fn drip_origin() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind drip");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                loop {
+                    if socket.write_all(b".").await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn open_transit(ws: &mut Client, stream: StreamId, port: u16) {
+    let connect = Packet::Connect {
+        stream,
+        kind: StreamType::Tcp,
+        port,
+        hostname: "127.0.0.1",
+    }
+    .encode();
+    ws.send(Message::Binary(encode_batch(&[connect])))
+        .await
+        .expect("connect");
+    loop {
+        let frame = next_binary_within(ws, 5).await;
+        if split(&frame)
+            .into_iter()
+            .any(|packet| matches!(decode(packet), Ok(Packet::Continue { .. })))
+        {
+            return;
+        }
+    }
+}
+
+fn percentiles(mut values: Vec<Duration>) -> (Duration, Duration) {
+    values.sort();
+    let p = |q: f64| {
+        let index = ((values.len() as f64 - 1.0) * q).round() as usize;
+        values[index]
+    };
+    (p(0.5), p(0.99))
+}
+
+/// NativeTransit lifecycle: does a half close reach the origin and come back as
+/// delivery evidence, and does an abort free a stream without touching the
+/// websocket?
+async fn transit_bench() {
+    const ROUNDS: usize = 50;
+    const BODY: usize = 1024;
+    let eof = eof_origin().await;
+    let drip = drip_origin().await;
+    let echo = echo_upstream().await;
+    let port = relay().await;
+    let mut ws = connect(port, "wisp,wisp+menura").await;
+    let _ = next_binary(&mut ws).await;
+    let extensions = client_extensions(MenuraExtensions::all(), false, None);
+    ws.send(Message::Binary(
+        Packet::Info {
+            major: 2,
+            minor: 1,
+            extensions: &extensions,
+        }
+        .encode(),
+    ))
+    .await
+    .expect("info");
+    let _ = next_binary(&mut ws).await;
+
+    println!("NativeTransit lifecycle, one relay, loopback, 1 KiB request body");
+    println!("step                        p50 ms   p99 ms   ok");
+
+    let payload = vec![0x42u8; BODY];
+    let mut half_close = Vec::new();
+    let mut answers = 0usize;
+    for round in 0..ROUNDS {
+        let stream = StreamId(10 + round as u32);
+        open_transit(&mut ws, stream, eof).await;
+        let mut frame = Packet::Data {
+            stream,
+            payload: &payload,
+        }
+        .encode();
+        frame.extend(ExtPacket::HalfClose { stream }.encode());
+        let started = Instant::now();
+        ws.send(Message::Binary(encode_batch(&[frame])))
+            .await
+            .expect("data plus half close");
+        let mut acked = false;
+        let mut answer = Vec::new();
+        while !acked || answer.is_empty() {
+            let frame = next_binary_within(&mut ws, 5).await;
+            for packet in split(&frame) {
+                match decode(packet) {
+                    Ok(Packet::Data { payload, .. }) => answer.extend_from_slice(payload),
+                    Err(_) => {
+                        if let Ok(ExtPacket::Ack {
+                            stream: id,
+                            applied,
+                        }) = decode_ext_packet(packet)
+                        {
+                            if id == stream && applied == BODY as u64 && !acked {
+                                acked = true;
+                                half_close.push(started.elapsed());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if answer == BODY.to_string().as_bytes() {
+            answers += 1;
+        }
+    }
+    let (p50, p99) = percentiles(half_close);
+    println!(
+        "half close, ack, answer    {:7.2}  {:7.2}   {}/{}",
+        p50.as_secs_f64() * 1000.0,
+        p99.as_secs_f64() * 1000.0,
+        answers,
+        ROUNDS
+    );
+
+    // Control: the same body without a half close. Nothing to acknowledge,
+    // because a 1 KiB body never reaches the 64 KiB ack stride.
+    let mut control_acks = 0usize;
+    for round in 0..ROUNDS {
+        let stream = StreamId(100 + round as u32);
+        open_transit(&mut ws, stream, eof).await;
+        ws.send(Message::Binary(
+            Packet::Data {
+                stream,
+                payload: &payload,
+            }
+            .encode(),
+        ))
+        .await
+        .expect("data only");
+        let deadline = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < deadline {
+            let Ok(Some(Ok(Message::Binary(frame)))) =
+                timeout(Duration::from_millis(10), ws.next()).await
+            else {
+                continue;
+            };
+            for packet in split(&frame) {
+                if let Ok(ExtPacket::Ack { stream: id, .. }) = decode_ext_packet(packet) {
+                    if id == stream {
+                        control_acks += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "no half close, acks        {:>24}   {}/{}",
+        "n/a", control_acks, ROUNDS
+    );
+
+    // Abort: a drip origin that never finishes, cancelled after its first byte.
+    let mut aborts = Vec::new();
+    let mut stopped = 0usize;
+    for round in 0..5 {
+        let stream = StreamId(200 + round as u32);
+        open_transit(&mut ws, stream, drip).await;
+        loop {
+            let frame = next_binary_within(&mut ws, 5).await;
+            if split(&frame)
+                .into_iter()
+                .any(|packet| matches!(decode(packet), Ok(Packet::Data { .. })))
+            {
+                break;
+            }
+        }
+        let started = Instant::now();
+        ws.send(Message::Binary(encode_batch(&[ExtPacket::Abort {
+            stream,
+            reason: menura_core::CloseReason::Voluntary,
+        }
+        .encode()])))
+            .await
+            .expect("abort");
+        let mut closed = false;
+        let mut extra_data = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed && Instant::now() < deadline {
+            let Ok(Some(Ok(Message::Binary(frame)))) =
+                timeout(Duration::from_millis(20), ws.next()).await
+            else {
+                continue;
+            };
+            for packet in split(&frame) {
+                match decode(packet) {
+                    Ok(Packet::Data { .. }) => extra_data += 1,
+                    Ok(Packet::Close { stream: id, .. }) if id == stream => closed = true,
+                    Err(_) => {}
+                    _ => {}
+                }
+            }
+        }
+        if closed && extra_data == 0 {
+            aborts.push(started.elapsed());
+            stopped += 1;
+        }
+    }
+    let (ap50, ap99) = percentiles(aborts);
+    println!(
+        "abort, close, no dribble   {:7.2}  {:7.2}   {}/{}",
+        ap50.as_secs_f64() * 1000.0,
+        ap99.as_secs_f64() * 1000.0,
+        stopped,
+        5
+    );
+
+    // The websocket must still work after those aborts.
+    let stream = StreamId(500);
+    open_transit(&mut ws, stream, echo).await;
+    ws.send(Message::Binary(
+        Packet::Data {
+            stream,
+            payload: b"still alive",
+        }
+        .encode(),
+    ))
+    .await
+    .expect("echo data");
+    let mut echoed = false;
+    for _ in 0..8 {
+        let frame = next_binary_within(&mut ws, 2).await;
+        if split(&frame).into_iter().any(|packet| {
+            matches!(decode(packet), Ok(Packet::Data { payload, .. }) if payload == b"still alive")
+        }) {
+            echoed = true;
+            break;
+        }
+    }
+    println!(
+        "websocket after abort        {:>36}",
+        if echoed { "alive" } else { "DEAD" }
+    );
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -823,6 +1190,10 @@ async fn main() {
     }
     if args.iter().any(|arg| arg == "--images") {
         image_bench().await;
+        return;
+    }
+    if args.iter().any(|arg| arg == "--transit") {
+        transit_bench().await;
         return;
     }
     if let Some(index) = args.iter().position(|arg| arg == "--soak") {
