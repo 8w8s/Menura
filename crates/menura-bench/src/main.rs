@@ -88,8 +88,12 @@ async fn connect(port: u16, protocols: &str) -> Client {
 }
 
 async fn next_binary(ws: &mut Client) -> Vec<u8> {
+    next_binary_within(ws, 10).await
+}
+
+async fn next_binary_within(ws: &mut Client, seconds: u64) -> Vec<u8> {
     loop {
-        let message = timeout(Duration::from_secs(10), ws.next())
+        let message = timeout(Duration::from_secs(seconds), ws.next())
             .await
             .expect("frame timeout")
             .expect("frame")
@@ -332,6 +336,173 @@ async fn throughput(mode: &'static str, protocols: &str, menura: MenuraExtension
     }
 }
 
+fn median(values: &mut [u128]) -> u128 {
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
+async fn send_frame(ws: &mut Client, packet: Vec<u8>, batched: bool) {
+    let frame = if batched {
+        encode_batch(&[packet])
+    } else {
+        packet
+    };
+    ws.send(Message::Binary(frame)).await.expect("send frame");
+}
+
+/// One real HTTP fetch through the tunnel: CONNECT host:80, send a GET, read
+/// until the origin closes. Returns time to first byte, total time and the body.
+async fn fetch_one(
+    ws: &mut Client,
+    host: &str,
+    path: &str,
+    batched: bool,
+    flow: bool,
+    stream: u32,
+) -> (Duration, Duration, Vec<u8>) {
+    let connect = Packet::Connect {
+        stream: StreamId(stream),
+        kind: StreamType::Tcp,
+        port: 80,
+        hostname: host,
+    }
+    .encode();
+    send_frame(ws, connect, batched).await;
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: menura-bench\r\nConnection: close\r\n\r\n"
+    );
+    let start = Instant::now();
+    let payload = Packet::Data {
+        stream: StreamId(stream),
+        payload: request.as_bytes(),
+    }
+    .encode();
+    send_frame(ws, payload, batched).await;
+    let mut ttfb = None;
+    let mut body = Vec::new();
+    loop {
+        // The relay reports a dead upstream connect after 15 s, wait past that.
+        let frame = next_binary_within(ws, 30).await;
+        let packets: Vec<&[u8]> = if batched {
+            decode_batch(&frame).unwrap_or_default()
+        } else {
+            vec![&frame[..]]
+        };
+        let mut got = 0usize;
+        let mut closed = false;
+        for packet in packets {
+            match decode(packet) {
+                Ok(Packet::Data { payload, .. }) => {
+                    if ttfb.is_none() {
+                        ttfb = Some(start.elapsed());
+                    }
+                    got += payload.len();
+                    body.extend_from_slice(payload);
+                }
+                Ok(Packet::Close { .. }) => closed = true,
+                _ => {}
+            }
+        }
+        if flow && got > 0 {
+            let update = ExtPacket::WindowUpdate {
+                stream: StreamId(stream),
+                credit: got as u32,
+            }
+            .encode();
+            send_frame(ws, update, batched).await;
+        }
+        if closed {
+            break;
+        }
+    }
+    (
+        ttfb.unwrap_or_else(|| start.elapsed()),
+        start.elapsed(),
+        body,
+    )
+}
+
+/// WISP against Menura, same relay, same sites, same machine.
+async fn fetch_bench() {
+    let port = relay().await;
+    // Plain HTTP hosts that answer reliably: two small pages and one 13 KiB one,
+    // so the table shows both connection cost and a little transfer cost.
+    let sites = [
+        ("example.com", "/"),
+        ("info.cern.ch", "/"),
+        ("httpforever.com", "/"),
+    ];
+    let repeats = 7;
+    println!("fetch, one relay on 127.0.0.1:{port}, HTTP/1.0 GET through the tunnel, {repeats} fetches per site");
+    println!("mode    site            bytes   ttfb p50 ms   total p50 ms   ok");
+    let mut summary = Vec::new();
+    for (mode, protocols, extensions) in [
+        ("wisp", "wisp", MenuraExtensions::none()),
+        ("menura", "wisp,wisp+menura", MenuraExtensions::all()),
+    ] {
+        let mut ws = connect(port, protocols).await;
+        let _ = next_binary(&mut ws).await;
+        let info = client_extensions(extensions, false, None);
+        let info_packet = Packet::Info {
+            major: 2,
+            minor: 1,
+            extensions: &info,
+        }
+        .encode();
+        ws.send(Message::Binary(info_packet)).await.expect("info");
+        let _ = next_binary(&mut ws).await;
+        let batched = extensions.has(MenuraExt::Batch);
+        let flow = extensions.has(MenuraExt::Flow);
+        let mut stream = 1u32;
+        let mut all_ttfb = Vec::new();
+        let mut all_total = Vec::new();
+        for (host, path) in sites {
+            let mut ttfb = Vec::with_capacity(repeats);
+            let mut total = Vec::with_capacity(repeats);
+            let mut bytes = 0usize;
+            let mut ok = 0usize;
+            let mut last_body = Vec::new();
+            for _ in 0..repeats {
+                let (first, done, body) =
+                    fetch_one(&mut ws, host, path, batched, flow, stream).await;
+                stream += 1;
+                bytes = body.len();
+                last_body = body.clone();
+                if body.starts_with(b"HTTP/1.") {
+                    ok += 1;
+                }
+                ttfb.push(first.as_micros());
+                total.push(done.as_micros());
+            }
+            let ttfb_p50 = median(&mut ttfb);
+            let total_p50 = median(&mut total);
+            println!(
+                "{mode:<7} {host:<15} {bytes:>6} {:<13.1} {:<14.1} {ok}/{repeats}",
+                ttfb_p50 as f64 / 1000.0,
+                total_p50 as f64 / 1000.0
+            );
+            assert!(
+                ok > 0,
+                "{mode} never fetched {host}: {:?}",
+                String::from_utf8_lossy(&last_body[..last_body.len().min(80)])
+            );
+            all_ttfb.append(&mut ttfb);
+            all_total.append(&mut total);
+        }
+        summary.push((mode, median(&mut all_ttfb), median(&mut all_total)));
+        let _ = ws.close(None).await;
+    }
+    println!();
+    println!("mode    ttfb p50 ms   total p50 ms");
+    for (mode, ttfb, total) in &summary {
+        println!(
+            "{mode:<7} {:<13.1} {:.1}",
+            *ttfb as f64 / 1000.0,
+            *total as f64 / 1000.0
+        );
+    }
+}
+
 async fn soak(seconds: u64) {
     let echo = echo_upstream().await;
     let port = relay().await;
@@ -401,6 +572,10 @@ async fn soak(seconds: u64) {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--fetch") {
+        fetch_bench().await;
+        return;
+    }
     if let Some(index) = args.iter().position(|arg| arg == "--soak") {
         let seconds = args
             .get(index + 1)
