@@ -329,6 +329,20 @@ completion callback only knew the id. Each stream handle now carries an epoch an
 the callback has to match it, and `a_reused_stream_id_keeps_the_new_stream` covers
 it.
 
+## The duplicate the end to end run caught
+
+The e2e run started failing with 1081344 bytes received for 1048576 sent, and the
+extra 32768 bytes were an exact duplicate of the in flight window. Not a replay bug
+and not the 64 KiB read size: putting the read chunk back to 16 KiB changed nothing.
+The client resent its unacknowledged tail the moment RESUME went out, while the relay
+had already written part of that tail to the origin before the socket died, so the
+origin legitimately echoed it twice. The relay acks the offset it actually applied
+(that is what RESUME_ACK is for) but the client was not waiting for it.
+
+The resend now waits for that ack, which drains the applied prefix first, and only
+the remainder goes back on the wire. Before: 1081344 of 1048576, mismatch. After:
+1048576 both ways, hashes equal, both modes, zero unexpected close events.
+
 ## What is not measured
 
 - No browser page, no service worker. The wasm client is measured by its Rust

@@ -68,8 +68,10 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
   with `MENURA_EGRESS_ALLOW`, for example `127.0.0.1/32` when the upstream is a
   local test server. The check runs on the addresses the DNS answer returned, so
   a hostname that resolves to a private address is blocked too.
-- One relay on loopback blocks the loopback echo the benchmarks use, which is
-  why `tools/jsclient.cjs` needs `MENURA_EGRESS_ALLOW=127.0.0.1/32`.
+- A relay on loopback blocks the loopback echo the benchmarks use, so
+  `tools/e2e.cjs` and `tools/jsclient.cjs` pass
+  `MENURA_EGRESS_ALLOW=127.0.0.1/32` to the relay they spawn. Anything else that
+  dials a local upstream needs the same line.
 - `MENURA_METRICS_ADDR` serves Prometheus text on `GET /metrics`:
   `menura_connections_total`, `menura_connections_active`,
   `menura_streams_total`, `menura_bytes_from_clients`, `menura_bytes_to_clients`,

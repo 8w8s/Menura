@@ -49,6 +49,7 @@ async function main() {
     env: {
       ...process.env,
       MENURA_LISTEN: '127.0.0.1:8098',
+      MENURA_EGRESS_ALLOW: process.env.MENURA_EGRESS_ALLOW ?? '127.0.0.1/32',
       MENURA_PASSWORD: '',
       MENURA_MOTD: 'jsclient',
     },
