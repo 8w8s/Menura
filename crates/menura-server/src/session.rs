@@ -15,12 +15,14 @@ use menura_core::{
 };
 use rand::RngCore;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
+use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 
+use crate::metrics::Stats;
 use crate::stream::{self, Offsets, StreamCmd, StreamHandle};
 use crate::Config;
 
@@ -71,7 +73,6 @@ struct State {
     buffer_packets: u32,
     window_bytes: u32,
     max_streams: usize,
-    diag: bool,
 }
 
 pub struct SessionShared {
@@ -79,6 +80,7 @@ pub struct SessionShared {
     /// Only registered sessions take part in resume. A session without a real
     /// token must never be reachable from another connection.
     registered: bool,
+    stats: Arc<Stats>,
     state: Mutex<State>,
 }
 
@@ -88,10 +90,12 @@ impl SessionShared {
         registered: bool,
         config: &Config,
         menura: MenuraExtensions,
+        stats: Arc<Stats>,
     ) -> Self {
         Self {
             token,
             registered,
+            stats,
             state: Mutex::new(State {
                 lanes: None,
                 streams: HashMap::new(),
@@ -101,13 +105,16 @@ impl SessionShared {
                 buffer_packets: config.buffer_packets,
                 window_bytes: config.window_bytes,
                 max_streams: config.max_streams,
-                diag: menura.has(MenuraExt::Diag),
             }),
         }
     }
 
     pub const fn token(&self) -> &[u8; RESUME_TOKEN_LEN] {
         &self.token
+    }
+
+    pub fn stats(&self) -> &Arc<Stats> {
+        &self.stats
     }
 
     /// Lane a stream's packets go on, from its current priority class.
@@ -327,7 +334,8 @@ async fn protocol_error(session: &Option<Arc<SessionShared>>, reason: CloseReaso
     }
 }
 
-async fn reject(sink: &mut Option<Sink>, reason: CloseReason) -> Result<(), Error> {
+async fn reject(sink: &mut Option<Sink>, stats: &Stats, reason: CloseReason) -> Result<(), Error> {
+    Stats::add(&stats.rejects_auth, 1);
     if let Some(sink) = sink.as_mut() {
         let packet = Packet::Close {
             stream: StreamId::HANDSHAKE,
@@ -344,25 +352,37 @@ pub async fn serve(
     socket: TcpStream,
     config: Config,
     registry: Arc<Registry>,
+    stats: Arc<Stats>,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let _ = socket.set_nodelay(true);
+    let max_frame_bytes = config.max_frame_bytes;
+    let limits = Some(WebSocketConfig {
+        max_message_size: Some(max_frame_bytes),
+        max_frame_size: Some(max_frame_bytes),
+        ..WebSocketConfig::default()
+    });
     let offered = Arc::new(std::sync::Mutex::new(String::new()));
     let capture = offered.clone();
     let menura_enabled = config.menura;
-    let ws = accept_hdr_async(socket, move |request: &Request, mut response: Response| {
-        let mut text = String::new();
-        if let Some(header) = request.headers().get("sec-websocket-protocol") {
-            text = header.to_str().unwrap_or_default().to_owned();
-        }
-        if let Some(protocol) = choose_protocol(&text, menura_enabled) {
-            response.headers_mut().insert(
-                "sec-websocket-protocol",
-                HeaderValue::from_str(protocol).expect("static protocol"),
-            );
-        }
-        *capture.lock().expect("offered") = text;
-        Ok(response)
-    })
+    let ws = accept_hdr_async_with_config(
+        socket,
+        move |request: &Request, mut response: Response| {
+            let mut text = String::new();
+            if let Some(header) = request.headers().get("sec-websocket-protocol") {
+                text = header.to_str().unwrap_or_default().to_owned();
+            }
+            if let Some(protocol) = choose_protocol(&text, menura_enabled) {
+                response.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_str(protocol).expect("static protocol"),
+                );
+            }
+            *capture.lock().expect("offered") = text;
+            Ok(response)
+        },
+        limits,
+    )
     .await?;
 
     let offered = offered.lock().expect("offered").clone();
@@ -404,8 +424,27 @@ pub async fn serve(
 
     let mut session: Option<Arc<SessionShared>> = None;
     let mut batch = false;
+    let handshake_deadline = tokio::time::Instant::now() + config.handshake_timeout;
 
-    while let Some(message) = source.next().await {
+    loop {
+        // Before the handshake finishes, a silent client holds a socket and a
+        // task forever unless there is a deadline. After it, the session lives
+        // until the client or the upstream goes away, or the relay drains.
+        let next = if session.is_none() {
+            match tokio::time::timeout_at(handshake_deadline, source.next()).await {
+                Ok(message) => message,
+                Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                message = source.next() => message,
+                _ = stop.changed() => break,
+            }
+        };
+        let Some(message) = next else {
+            break;
+        };
         let Ok(message) = message else {
             break;
         };
@@ -436,21 +475,21 @@ pub async fn serve(
                     }
                     if let Some(expected) = &config.password {
                         let Some((username, password)) = password_from(extensions) else {
-                            reject(&mut sink, CloseReason::AuthRequired).await?;
+                            reject(&mut sink, &stats, CloseReason::AuthRequired).await?;
                             return Ok(());
                         };
                         let user_ok = config.username.is_empty()
                             || constant_time_eq(username.as_bytes(), config.username.as_bytes());
                         let secret_ok = constant_time_eq(password.as_bytes(), expected.as_bytes());
                         if !(user_ok && secret_ok) {
-                            reject(&mut sink, CloseReason::AuthBadCredentials).await?;
+                            reject(&mut sink, &stats, CloseReason::AuthBadCredentials).await?;
                             return Ok(());
                         }
                     }
                     if let Some(expected) = &config.client_key {
                         let entries = decode_extensions(extensions)?;
                         let Some(entry) = entries.iter().find(|entry| entry.id == EXT_KEY) else {
-                            reject(&mut sink, CloseReason::AuthRequired).await?;
+                            reject(&mut sink, &stats, CloseReason::AuthRequired).await?;
                             return Ok(());
                         };
                         let verified = parse_key_auth_metadata(entry.metadata).is_some_and(
@@ -471,7 +510,7 @@ pub async fn serve(
                             },
                         );
                         if !verified {
-                            reject(&mut sink, CloseReason::AuthBadSignature).await?;
+                            reject(&mut sink, &stats, CloseReason::AuthBadSignature).await?;
                             return Ok(());
                         }
                     }
@@ -498,6 +537,7 @@ pub async fn serve(
                                     true,
                                     &config,
                                     negotiated.menura,
+                                    stats.clone(),
                                 ));
                                 registry.insert(token, created.clone());
                                 created
@@ -510,13 +550,13 @@ pub async fn serve(
                             false,
                             &config,
                             negotiated.menura,
+                            stats.clone(),
                         )),
                     };
                     {
                         let mut state = shared.state.lock().await;
                         state.batch = batch;
                         state.flow = negotiated.menura.has(MenuraExt::Flow);
-                        state.diag = negotiated.menura.has(MenuraExt::Diag);
                     }
                     if let Some(sink) = sink.take() {
                         attach(&shared, sink, batch).await;
@@ -553,8 +593,12 @@ pub async fn serve(
                         continue;
                     }
                     if session.is_none() {
-                        if config.password.is_some() {
-                            reject(&mut sink, CloseReason::AuthRequired).await?;
+                        // A v1 client never sends INFO, so it can never present
+                        // key auth. With a key configured, the only honest
+                        // answer is to refuse the stream instead of opening it
+                        // without authentication.
+                        if config.password.is_some() || config.client_key.is_some() {
+                            reject(&mut sink, &stats, CloseReason::AuthRequired).await?;
                             return Ok(());
                         }
                         let created = Arc::new(SessionShared::new(
@@ -562,6 +606,7 @@ pub async fn serve(
                             false,
                             &config,
                             MenuraExtensions::none(),
+                            stats.clone(),
                         ));
                         if let Some(sink) = sink.take() {
                             attach(&created, sink, false).await;
@@ -587,12 +632,14 @@ pub async fn serve(
                             .await;
                         continue;
                     }
+                    Stats::add(&shared.stats().streams_total, 1);
                     let spec = stream::StreamSpec {
                         id: stream,
                         host: hostname.to_owned(),
                         port,
                         window,
                         flow,
+                        egress: config.egress.clone(),
                     };
                     let (command, receiver) = mpsc::channel(64);
                     let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));
@@ -679,6 +726,7 @@ pub async fn serve(
                             }
                         }
                         ExtPacket::Resume { entries } => {
+                            Stats::add(&shared.stats().resumes, 1);
                             let mut state = shared.state.lock().await;
                             let live: Vec<u32> =
                                 entries.iter().map(|entry| entry.stream.0).collect();
