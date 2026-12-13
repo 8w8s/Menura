@@ -20,6 +20,19 @@ fn parse_key(text: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
+/// Reads the configured public key.
+///
+/// An operator who set `MENURA_CLIENT_KEY` expects key auth, so a typo has to
+/// stop the relay instead of quietly leaving it without auth.
+fn client_key_from(value: Option<&str>) -> Result<Option<[u8; 32]>, String> {
+    match value {
+        Some(text) if !text.trim().is_empty() => parse_key(text)
+            .map(Some)
+            .ok_or_else(|| format!("MENURA_CLIENT_KEY must be 64 hex characters, got {text:?}")),
+        _ => Ok(None),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: String,
@@ -29,20 +42,19 @@ pub struct Config {
     pub motd: String,
     pub buffer_packets: u32,
     pub window_bytes: u32,
-    pub batch_ms: u64,
     pub max_streams: usize,
     pub resume_ttl: Duration,
     pub menura: bool,
 }
 
 impl Config {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, String> {
         let get = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
-        Self {
+        Ok(Self {
             listen: get("MENURA_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".to_owned()),
             username: get("MENURA_USERNAME").unwrap_or_else(|| "menura".to_owned()),
             password: get("MENURA_PASSWORD"),
-            client_key: get("MENURA_CLIENT_KEY").and_then(|value| parse_key(&value)),
+            client_key: client_key_from(get("MENURA_CLIENT_KEY").as_deref())?,
             motd: get("MENURA_MOTD").unwrap_or_else(|| "menura relay".to_owned()),
             buffer_packets: get("MENURA_BUFFER_PACKETS")
                 .and_then(|value| value.parse().ok())
@@ -50,9 +62,6 @@ impl Config {
             window_bytes: get("MENURA_WINDOW_BYTES")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(256 * 1024),
-            batch_ms: get("MENURA_BATCH_MS")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
             max_streams: get("MENURA_MAX_STREAMS")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(256),
@@ -62,7 +71,7 @@ impl Config {
                     .unwrap_or(30),
             ),
             menura: get("MENURA_DISABLE_EXTENSIONS").is_none(),
-        }
+        })
     }
 
     pub fn test_default() -> Self {
@@ -74,7 +83,6 @@ impl Config {
             motd: "menura test relay".to_owned(),
             buffer_packets: 64,
             window_bytes: 64 * 1024,
-            batch_ms: 0,
             max_streams: 16,
             resume_ttl: Duration::from_secs(10),
             menura: true,
@@ -93,5 +101,33 @@ pub async fn run(listener: TcpListener, config: Config) -> std::io::Result<()> {
                 eprintln!("session {peer} ended: {error}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{client_key_from, parse_key};
+
+    #[test]
+    fn parse_key_needs_exactly_sixty_four_hex_characters() {
+        let text = "ab".repeat(32);
+        assert_eq!(parse_key(&text), Some([0xab; 32]));
+        assert_eq!(parse_key(&text[..62]), None);
+        assert_eq!(parse_key(&format!("{text}0")), None);
+        assert_eq!(parse_key(&"zz".repeat(32)), None);
+        assert_eq!(parse_key(""), None);
+        assert_eq!(parse_key("   "), None);
+    }
+
+    #[test]
+    fn a_bad_configured_key_stops_startup_instead_of_dropping_auth() {
+        assert_eq!(client_key_from(None), Ok(None));
+        assert_eq!(client_key_from(Some("   ")), Ok(None));
+        assert_eq!(
+            client_key_from(Some(&"cd".repeat(32))),
+            Ok(Some([0xcd; 32]))
+        );
+        assert!(client_key_from(Some("not-hex")).is_err());
+        assert!(client_key_from(Some(&"ab".repeat(31))).is_err());
     }
 }

@@ -37,6 +37,10 @@ pub struct StreamHandle {
     pub cmd: mpsc::Sender<StreamCmd>,
     pub priority: Priority,
     pub offsets: Arc<Mutex<Offsets>>,
+    /// Bumped on every CONNECT for this stream id. A task only reports a close
+    /// if it still owns the id, so a reused id is not killed by the previous
+    /// stream's shutdown.
+    pub epoch: u64,
 }
 
 pub struct StreamSpec {
@@ -69,9 +73,10 @@ pub fn spawn(
     spec: StreamSpec,
     rx: mpsc::Receiver<StreamCmd>,
     offsets: Arc<Mutex<Offsets>>,
+    epoch: u64,
 ) {
     tokio::spawn(async move {
-        if let Err(error) = run(session, spec, rx, offsets).await {
+        if let Err(error) = run(session, spec, rx, offsets, epoch).await {
             eprintln!("stream ended: {error}");
         }
     });
@@ -97,6 +102,7 @@ async fn run(
     spec: StreamSpec,
     mut cmd_rx: mpsc::Receiver<StreamCmd>,
     offsets: Arc<Mutex<Offsets>>,
+    epoch: u64,
 ) -> std::io::Result<()> {
     let socket = match timeout(
         Duration::from_secs(15),
@@ -107,13 +113,13 @@ async fn run(
         Ok(Ok(socket)) => socket,
         Ok(Err(error)) => {
             session
-                .on_stream_closed(spec.id, connect_reason(&error))
+                .on_stream_closed(epoch, spec.id, connect_reason(&error))
                 .await;
             return Ok(());
         }
         Err(_) => {
             session
-                .on_stream_closed(spec.id, CloseReason::ConnectTimeout)
+                .on_stream_closed(epoch, spec.id, CloseReason::ConnectTimeout)
                 .await;
             return Ok(());
         }
@@ -200,7 +206,7 @@ async fn run(
             }
         }
     }
-    session.on_stream_closed(spec.id, reason).await;
+    session.on_stream_closed(epoch, spec.id, reason).await;
     Ok(())
 }
 

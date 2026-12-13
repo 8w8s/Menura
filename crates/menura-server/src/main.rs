@@ -5,7 +5,8 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let config = Config::from_env();
+    let config = Config::from_env()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let listener = TcpListener::bind(&config.listen).await?;
     println!("menura-server listening on {}", listener.local_addr()?);
     if config.password.is_none() {
