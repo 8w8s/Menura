@@ -3,9 +3,7 @@
 mod codec;
 mod ext;
 mod frame;
-mod meter;
 mod pool;
-mod stream;
 
 pub use codec::{
     decode, decode_extensions, encode_extensions, CloseReason, CodecError, Extension, Packet,
@@ -24,6 +22,4 @@ pub use frame::{
     decode_batch, encode_batch, ExtPacket, Priority, ResumeEntry, TYPE_PING, TYPE_PONG,
     TYPE_PRIORITY, TYPE_RESUME, TYPE_WINDOW_UPDATE,
 };
-pub use meter::{ChannelStats, Meter, StreamStats};
 pub use pool::{Channel, Pool, DEFAULT_CHANNELS, MAX_CHANNELS};
-pub use stream::StreamState;
