@@ -688,6 +688,7 @@ fn on_channel_message(inner: &Rc<RefCell<Inner>>, id: u8, event: &MessageEvent) 
 
 fn handle_frame(inner: &mut Inner, channel: u8, frame: &[u8]) {
     match decode(frame) {
+        Ok(Packet::Hints { .. }) => {}
         Ok(Packet::Info {
             major,
             minor,

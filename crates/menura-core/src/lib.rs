@@ -7,14 +7,15 @@ mod policy;
 mod pool;
 
 pub use codec::{
-    decode, decode_extensions, encode_extensions, CloseReason, CodecError, Extension, Packet,
-    StreamId, StreamType, VERSION_MAJOR, VERSION_MINOR,
+    decode, decode_extensions, decode_hints, encode_extensions, encode_hints, CloseReason,
+    CodecError, Extension, Hint, Packet, StreamId, StreamType, HINT_HOST_MAX, TYPE_HINTS,
+    VERSION_MAJOR, VERSION_MINOR,
 };
 pub use ext::{
     client_extensions, key_auth_metadata, negotiate, parse_key_auth_metadata,
     parse_password_metadata, password_metadata, server_extensions, KeyAuth, MenuraExt,
     MenuraExtensions, NegotiateError, Negotiated, PasswordAuth, ServerInfo, ALG_ED25519,
-    CLIENT_SUBPROTOCOLS, EXT_BATCH, EXT_DIAG, EXT_FLOW, EXT_KEY, EXT_METERING, EXT_MOTD,
+    CLIENT_SUBPROTOCOLS, EXT_BATCH, EXT_DIAG, EXT_FLOW, EXT_HINTS, EXT_KEY, EXT_METERING, EXT_MOTD,
     EXT_NATIVE, EXT_PASSWORD, EXT_PICKING, EXT_PRIORITY, EXT_RACING, EXT_RESUME, EXT_STREAM_OPEN,
     EXT_UDP, MENURA_SUBPROTOCOL,
 };

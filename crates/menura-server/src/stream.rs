@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 
+use crate::hints::Hints;
 use crate::metrics::Stats;
 use crate::session::SessionShared;
 
@@ -110,6 +111,7 @@ pub struct StreamSpec {
     pub window: u32,
     pub flow: bool,
     pub egress: Policy,
+    pub hints: Option<Arc<Hints>>,
 }
 
 /// Byte range to re-emit for a client that resumes at `offset`.
@@ -248,6 +250,12 @@ pub(crate) async fn allowed_addresses(
 }
 
 async fn connect_upstream(spec: &StreamSpec, stats: &Stats) -> Result<TcpStream, CloseReason> {
+    if let Some(hints) = &spec.hints {
+        if let Some(socket) = hints.take(&spec.host, spec.port).await {
+            Stats::add(&stats.hints_used, 1);
+            return Ok(socket);
+        }
+    }
     let allowed = allowed_addresses(&spec.host, spec.port, &spec.egress, stats).await?;
     let mut reason = CloseReason::Unreachable;
     for address in allowed.into_iter().take(CONNECT_ATTEMPTS) {

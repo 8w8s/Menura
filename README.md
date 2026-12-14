@@ -68,7 +68,8 @@ public keys so a key can be rotated without downtime; `MENURA_CLIENT_KEY` is rea
 as a one element list), `MENURA_UDP_PORTS` (53,443; an empty value turns UDP off,
 and the greeting only advertises UDP when the list is not empty),
 `MENURA_UDP_IDLE_SECS` (60), `MENURA_RESUME_TTL_SECS` (30),
-`MENURA_DISABLE_EXTENSIONS` (advertise stock only), `MENURA_EGRESS_ALLOW`
+`MENURA_DISABLE_EXTENSIONS` (advertise stock only), `MENURA_DISABLE_HINTS`
+(turn the warm pool off; it needs a token table to be offered at all), `MENURA_EGRESS_ALLOW`
 (comma separated CIDRs added to the default), `MENURA_EGRESS_OPEN` (no egress
 check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
 `host:port` for the metrics listener), `MENURA_HANDSHAKE_TIMEOUT_SECS` (10),
@@ -106,6 +107,11 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
   websocket handshake: a burst is served, a short bucket waits inside the allowed
   window, and only what is left over is refused, with `retry-after`. It is off by
   default, so a relay that never set it behaves exactly as before.
+- HINTS (0x49) lets a client name hosts it will need next, and the relay dials
+  them so the next CONNECT starts on a warm socket. It requires a token, it runs
+  the same egress policy as a CONNECT, and it never answers, so the pool cannot
+  be turned into a scanner. 16 entries per packet, 64 per session, 64 sockets in
+  the pool, 10 second lifetime. `MENURA_DISABLE_HINTS` turns it off.
 - UDP CONNECT is supported for the ports in `MENURA_UDP_PORTS`, behind the same
   egress policy as TCP (the check runs on the resolved addresses, so a name that
   points at loopback is blocked). A datagram stream gets its CONTINUE like any
@@ -266,5 +272,7 @@ socket are all real; only the page and the service worker are absent.
   relay.
 - Throughput and latency numbers are loopback, plus one run at 40 ms RTT and
   0.5 % loss. Nothing here measures a real browser or a real network path.
+- The bundled wasm client does not send HINTS yet; the Zeolite engine does, from
+  the document head it has already read. A relay treats the two identically.
 - Server side TLS termination, compression, multipath and no_std are deliberate
   non-goals.

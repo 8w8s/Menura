@@ -6,11 +6,13 @@ use std::time::Duration;
 use menura_core::Policy;
 
 use crate::fairness::Fairness;
+use crate::hints::Hints;
 use crate::tokens::Tokens;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 pub mod fairness;
+pub mod hints;
 pub mod metrics;
 pub mod session;
 pub mod stream;
@@ -88,6 +90,8 @@ pub struct Config {
     pub fairness: Option<Arc<Fairness>>,
     /// Key the bucket on the last X-Forwarded-For hop instead of the socket.
     pub trust_proxy: bool,
+    /// Warm pool for hinted hosts. Off when unset.
+    pub hints: Option<Arc<Hints>>,
     /// UDP ports a stream may reach. Empty disables UDP entirely.
     pub udp_ports: Vec<u16>,
     /// How long a UDP stream may stay silent before it is dropped.
@@ -134,6 +138,9 @@ impl Config {
                 .map(|text| Fairness::parse(&text).map(Arc::new))
                 .transpose()?,
             trust_proxy: get("MENURA_TRUST_PROXY").is_some(),
+            hints: get("MENURA_DISABLE_HINTS")
+                .is_none()
+                .then(|| Arc::new(Hints::new())),
             udp_ports: ports_from(get("MENURA_UDP_PORTS").as_deref().unwrap_or("53,443")),
             udp_idle: Duration::from_secs(
                 get("MENURA_UDP_IDLE_SECS")
@@ -182,6 +189,7 @@ impl Config {
             tokens: Arc::new(Tokens::default()),
             fairness: None,
             trust_proxy: false,
+            hints: None,
             udp_ports: vec![53, 443],
             udp_idle: Duration::from_secs(5),
             motd: "menura test relay".to_owned(),

@@ -20,6 +20,8 @@ pub const EXT_BATCH: u8 = 0x46;
 pub const EXT_FLOW: u8 = 0x47;
 /// NativeTransit lifecycle: HALF_CLOSE and ABORT on a live stream.
 pub const EXT_NATIVE: u8 = 0x48;
+/// Warm pool hints: the client names hosts it expects to need next.
+pub const EXT_HINTS: u8 = 0x49;
 
 pub const CLIENT_SUBPROTOCOLS: [&str; 2] = ["wisp", "wisp+menura"];
 pub const MENURA_SUBPROTOCOL: &str = "wisp+menura";
@@ -35,6 +37,7 @@ pub enum MenuraExt {
     Batch,
     Flow,
     Native,
+    Hints,
 }
 
 impl MenuraExt {
@@ -61,6 +64,7 @@ impl MenuraExt {
             Self::Batch => EXT_BATCH,
             Self::Flow => EXT_FLOW,
             Self::Native => EXT_NATIVE,
+            Self::Hints => EXT_HINTS,
         }
     }
 
@@ -75,6 +79,7 @@ impl MenuraExt {
             EXT_BATCH => Some(Self::Batch),
             EXT_FLOW => Some(Self::Flow),
             EXT_NATIVE => Some(Self::Native),
+            EXT_HINTS => Some(Self::Hints),
             _ => None,
         }
     }
@@ -94,6 +99,7 @@ impl MenuraExt {
             Self::Batch => "batch",
             Self::Flow => "flow",
             Self::Native => "native",
+            Self::Hints => "hints",
         }
     }
 }

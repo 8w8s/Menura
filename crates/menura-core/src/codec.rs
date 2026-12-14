@@ -10,6 +10,7 @@ pub const TYPE_DATA: u8 = 0x02;
 pub const TYPE_CONTINUE: u8 = 0x03;
 pub const TYPE_CLOSE: u8 = 0x04;
 pub const TYPE_INFO: u8 = 0x05;
+pub const TYPE_HINTS: u8 = 0x0e;
 
 const HEADER_LEN: usize = 5;
 
@@ -22,6 +23,13 @@ impl StreamId {
     pub const fn is_handshake(self) -> bool {
         self.0 == 0
     }
+}
+
+/// One entry of a HINTS packet: a host the client expects to need next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hint<'a> {
+    pub host: &'a str,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +150,11 @@ pub enum Packet<'a> {
         minor: u8,
         extensions: &'a [u8],
     },
+    /// A warm pool request. The body is a count and host entries, see
+    /// [encode_hints]; the relay never answers it.
+    Hints {
+        body: &'a [u8],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +180,7 @@ impl Packet<'_> {
             Self::Continue { stream, .. } => (TYPE_CONTINUE, stream),
             Self::Close { stream, .. } => (TYPE_CLOSE, stream),
             Self::Info { .. } => (TYPE_INFO, StreamId::HANDSHAKE),
+            Self::Hints { .. } => (TYPE_HINTS, StreamId::HANDSHAKE),
         };
         out.push(packet_type);
         out.extend_from_slice(&stream.0.to_le_bytes());
@@ -195,6 +209,7 @@ impl Packet<'_> {
                 out.push(minor);
                 out.extend_from_slice(extensions);
             }
+            Self::Hints { body } => out.extend_from_slice(body),
         }
     }
 }
@@ -244,9 +259,49 @@ pub fn decode(buf: &[u8]) -> Result<Packet<'_>, CodecError> {
                 extensions: &body[2..],
             }
         }
+        TYPE_HINTS => Packet::Hints { body },
         other => return Err(CodecError::UnknownPacketType(other)),
     };
     Ok(packet)
+}
+
+/// Largest host a hint may carry, so a single entry cannot fill a frame.
+pub const HINT_HOST_MAX: usize = 255;
+
+/// Builds a HINTS packet: count, then port and NUL terminated host per entry.
+pub fn encode_hints(entries: &[Hint<'_>]) -> Vec<u8> {
+    let count = u8::try_from(entries.len()).unwrap_or(u8::MAX);
+    let mut out = vec![TYPE_HINTS, 0, 0, 0, 0, count];
+    for hint in entries.iter().take(usize::from(count)) {
+        out.extend_from_slice(&hint.port.to_le_bytes());
+        out.extend_from_slice(hint.host.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+/// Parses the body of a HINTS packet. A truncated or empty entry is an error,
+/// never a silently shorter list.
+pub fn decode_hints(body: &[u8]) -> Result<Vec<Hint<'_>>, CodecError> {
+    let count = usize::from(*body.first().ok_or(CodecError::Truncated)?);
+    let mut rest = &body[1..];
+    let mut entries = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        let fixed = rest.get(..2).ok_or(CodecError::Truncated)?;
+        let port = u16::from_le_bytes([fixed[0], fixed[1]]);
+        let tail = &rest[2..];
+        let end = tail
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(CodecError::Truncated)?;
+        let host = str::from_utf8(&tail[..end]).map_err(|_| CodecError::InvalidHostname)?;
+        if host.is_empty() || host.len() > HINT_HOST_MAX {
+            return Err(CodecError::InvalidHostname);
+        }
+        entries.push(Hint { host, port });
+        rest = &tail[end + 1..];
+    }
+    Ok(entries)
 }
 
 pub fn decode_extensions(mut data: &[u8]) -> Result<Vec<Extension<'_>>, CodecError> {
@@ -299,6 +354,32 @@ mod tests {
         for raw in 0u8..=0xff {
             assert_eq!(CloseReason::from_u8(raw).to_u8(), raw);
         }
+    }
+
+    #[test]
+    fn hints_round_trip_and_refuse_a_torn_entry() {
+        let entries = [
+            Hint {
+                host: "example.com",
+                port: 443,
+            },
+            Hint {
+                host: "cdn.example.com",
+                port: 80,
+            },
+        ];
+        let packet = encode_hints(&entries);
+        match decode(&packet).expect("decode") {
+            Packet::Hints { body } => {
+                assert_eq!(decode_hints(body).expect("entries"), entries.as_slice());
+            }
+            other => panic!("expected hints, got {other:?}"),
+        }
+        assert_eq!(packet[5], 2, "count sits after the header");
+        let torn = &packet[..packet.len() - 2];
+        assert!(decode_hints(&torn[5..]).is_err());
+        assert!(decode_hints(&[1, 0xbb, 0x01]).is_err(), "no terminator");
+        assert!(decode_hints(&[1, 0xbb, 0x01, 0]).is_err(), "empty host");
     }
 
     #[test]

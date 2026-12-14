@@ -46,6 +46,10 @@ pub struct Stats {
     pub datagrams_up: AtomicU64,
     /// Datagrams read from upstream and sent to clients.
     pub datagrams_down: AtomicU64,
+    pub hint_packets: AtomicU64,
+    pub hint_refused: AtomicU64,
+    pub hints_warmed: AtomicU64,
+    pub hints_used: AtomicU64,
 }
 
 impl Default for Stats {
@@ -76,6 +80,10 @@ impl Stats {
             udp_blocked: AtomicU64::new(0),
             datagrams_up: AtomicU64::new(0),
             datagrams_down: AtomicU64::new(0),
+            hint_packets: AtomicU64::new(0),
+            hint_refused: AtomicU64::new(0),
+            hints_warmed: AtomicU64::new(0),
+            hints_used: AtomicU64::new(0),
         }
     }
 
@@ -206,6 +214,30 @@ impl Stats {
             "Datagrams written upstream",
             "counter",
             Self::get(&self.datagrams_up),
+        );
+        line(
+            "menura_hint_packets",
+            "HINTS packets received",
+            "counter",
+            Self::get(&self.hint_packets),
+        );
+        line(
+            "menura_hint_refused",
+            "HINTS packets refused because the session was unauthenticated",
+            "counter",
+            Self::get(&self.hint_refused),
+        );
+        line(
+            "menura_hints_warmed",
+            "Sockets dialled from a hint",
+            "counter",
+            Self::get(&self.hints_warmed),
+        );
+        line(
+            "menura_hints_used",
+            "CONNECTs served by a warm socket",
+            "counter",
+            Self::get(&self.hints_used),
         );
         line(
             "menura_datagrams_down",

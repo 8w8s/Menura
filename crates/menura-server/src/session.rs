@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 
+use crate::hints::Hints;
 use crate::metrics::Stats;
 use crate::stream::{self, Offsets, StreamCmd, StreamHandle};
 use crate::tokens::{now_epoch, Grant};
@@ -39,6 +40,9 @@ type Lane = mpsc::Sender<Vec<u8>>;
 
 const LANES: usize = 4;
 const MAX_BATCH: usize = 64;
+/// Entries one HINTS packet may name, and one session may spend in total.
+const HINT_PACKET_MAX: usize = 16;
+const HINT_SESSION_BUDGET: u32 = 64;
 const RESUME_TOKEN_LEN: usize = 16;
 /// Packets a writer lane may hold before the producer waits. This is the relay's
 /// memory bound per connection: without it a client that stops reading from the
@@ -618,6 +622,7 @@ pub async fn serve(
     .await?;
 
     let grant = grant_cell.lock().expect("grant").clone();
+    let hint_budget = Arc::new(std::sync::atomic::AtomicU32::new(HINT_SESSION_BUDGET));
     let offered = offered.lock().expect("offered").clone();
     let tokens: Vec<&str> = offered.split(',').map(str::trim).collect();
     let menura = menura_enabled && tokens.contains(&"wisp+menura");
@@ -645,12 +650,18 @@ pub async fn serve(
     });
 
     if !v1 {
+        let mut set = if menura {
+            MenuraExtensions::all()
+        } else {
+            MenuraExtensions::none()
+        };
+        // A warm pool without a credential is an SSRF amplifier, so hints are
+        // only offered to a relay that has a token table.
+        if config.hints.is_some() && !config.tokens.is_empty() {
+            set.insert(MenuraExt::Hints);
+        }
         let extensions = server_extensions(
-            if menura {
-                MenuraExtensions::all()
-            } else {
-                MenuraExtensions::none()
-            },
+            set,
             !config.udp_ports.is_empty(),
             Some(&config.motd),
             config.password.is_some(),
@@ -842,6 +853,50 @@ pub async fn serve(
                     }
                     session = Some(shared);
                 }
+                Ok(Packet::Hints { body }) => {
+                    let Some(shared) = session.clone() else {
+                        continue;
+                    };
+                    let Some(hints) = config.hints.clone() else {
+                        continue;
+                    };
+                    Stats::add(&shared.stats().hint_packets, 1);
+                    let Ok(entries) = menura_core::decode_hints(body) else {
+                        protocol_error(&session, CloseReason::ClientError).await;
+                        protocol_broken = true;
+                        continue;
+                    };
+                    if grant.is_none() {
+                        Stats::add(&shared.stats().hint_refused, 1);
+                        shared
+                            .enqueue_system(
+                                Packet::Close {
+                                    stream: StreamId::HANDSHAKE,
+                                    reason: CloseReason::AuthRequired,
+                                }
+                                .encode(),
+                            )
+                            .await;
+                        continue;
+                    }
+                    let take = entries.len().min(HINT_PACKET_MAX);
+                    let left = hint_budget.load(Ordering::Relaxed);
+                    if take == 0 || left < take as u32 {
+                        Stats::add(&shared.stats().hint_refused, 1);
+                        continue;
+                    }
+                    hint_budget.fetch_sub(take as u32, Ordering::Relaxed);
+                    let list: Vec<(String, u16)> = entries
+                        .iter()
+                        .take(take)
+                        .map(|hint| (hint.host.to_owned(), hint.port))
+                        .collect();
+                    let egress = config.egress.clone();
+                    let stats = Arc::clone(shared.stats());
+                    tokio::spawn(async move {
+                        Hints::warm(&hints, &list, &egress, &stats).await;
+                    });
+                }
                 Ok(Packet::Connect {
                     stream,
                     kind,
@@ -972,6 +1027,7 @@ pub async fn serve(
                         window,
                         flow,
                         egress: config.egress.clone(),
+                        hints: config.hints.clone(),
                     };
                     let (command, receiver) = mpsc::channel(64);
                     let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));

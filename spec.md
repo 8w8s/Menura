@@ -48,8 +48,14 @@ stream id.
 | 0x03 | CONTINUE | buffer remaining u32 LE |
 | 0x04 | CLOSE | reason u8 |
 | 0x05 | INFO | major u8, minor u8, extension entries to end |
+| 0x0e | HINTS | count u8, then per entry: port u16 LE, host UTF-8, terminator 0x00 |
 
-Stream id 0 is the handshake stream. INFO always travels on stream 0.
+Stream id 0 is the handshake stream. INFO, HINTS and the session credit
+CONTINUE travel on stream 0.
+
+HINTS is one way: the client names hosts it expects to need, the relay dials
+them and keeps the sockets warm, and it never answers, not even to say whether
+a dial worked. See section 16.
 
 Close reasons used here: 0x02 voluntary, 0x04 incompatible extensions, 0x41
 invalid info, 0x42 unreachable, 0x48 blocked, 0x49 throttled, 0xc0 bad
@@ -91,6 +97,7 @@ survive a Menura INFO, and how future extensions stay additive.
 | 0x46 | BATCH | both | batch envelope accepted |
 | 0x47 | FLOW | both | WINDOW_UPDATE credit accepted |
 | 0x48 | NATIVE | both | NativeTransit: HALF_CLOSE, ABORT, DATA before CONTINUE |
+| 0x49 | HINTS | both | warm pool hint packet 0x0e; the server advertises it only when it has a token table |
 
 Ids 0x06 to 0x3f stay clear for future stock revisions. Menura owns 0x40 to
 0x4f. Any id outside the table is ignored.
@@ -361,3 +368,31 @@ rule of stock WISP:
 The 64 KiB budget is what keeps the extension honest: a client cannot use the
 window before CONTINUE as a licence to queue unbounded bytes for a host that may
 never answer. It is one full request for anything a browser opens.
+
+## 16. HINTS (0x49)
+
+A CONNECT pays a name lookup and a TCP handshake. A client that has just read a
+document knows which hosts it is about to need, so it can name them before the
+browser asks, and the next CONNECT for one of them starts on a socket that is
+already open.
+
+Rules, all of them load bearing:
+
+1. HINTS requires a credential. A session without a token gets CLOSE 0xc2 on
+   the handshake stream, because a warm pool driven by an unauthenticated
+   handshake is an SSRF amplifier.
+2. The relay advertises 0x49 only when it has a token table, so a client can
+   offer hints only when the relay will take them.
+3. Warming runs the same egress policy as a CONNECT, on the resolved addresses,
+   so a hint cannot reach loopback, private, CGNAT or any other non public
+   address that a CONNECT could not reach.
+4. Every entry is dialled, never forwarded, and no result is reported back: no
+   packet, no reason, no timing hint. The pool cannot be used as a port scanner.
+5. Caps: 16 entries per packet, 64 entries per session, 64 sockets in the pool
+   across all hosts, 10 second lifetime, 5 second dial timeout. A hint beyond a
+   cap is dropped, never queued.
+6. A warm socket is handed to a CONNECT only if it is younger than the
+   lifetime and the origin has not closed it. A stale or closed socket is
+   dropped and the CONNECT dials as it normally would.
+7. An empty hint list, a torn entry or a missing terminator is a protocol
+   error: CLOSE 0x81 on the handshake stream, not a silently shorter list.
