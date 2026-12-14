@@ -252,7 +252,13 @@ socket are all real; only the page and the service worker are absent.
   or proxying further. It has no per client allowlist.
 - The fairness bucket is per client address at the handshake, so it does not
   shape an already open session. It is off unless `MENURA_RATE_LIMIT` is set, and
-  addresses behind one NAT share a bucket.
+  addresses behind one NAT share a bucket. Behind a proxy that terminates the
+  connection the address the relay sees is the proxy, not the client: on the
+  Northflank ingress one burst of twenty handshakes landed on four pods, so the
+  bucket filled four times and the limit diluted by the pod count. Reading
+  `X-Forwarded-For` would fix the key but the header does not exist until the
+  request is read, so that check has to move inside the handshake callback and it
+  is not done yet.
 - Token budgets are per relay process and reset on restart. They are not a billing
   ledger, and the metrics listener is not published by the platform that runs the
   relay.
