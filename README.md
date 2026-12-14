@@ -62,7 +62,8 @@ bearer tokens as `name:secret:expiry:budget`, comma separated, read from the
 `token` query parameter; expiry is epoch seconds or `-` for never, budget is MiB
 or `-` for unmetered, and a secret shorter than 16 characters stops startup),
 `MENURA_RATE_LIMIT` (`<count>/<secs>@<max_wait_ms>` of handshakes per client
-address, off unless set), `MENURA_CLIENT_KEYS` (a comma separated list of Ed25519
+address, off unless set), `MENURA_TRUST_PROXY` (key the bucket on the last
+`X-Forwarded-For` hop, for a relay behind one proxy), `MENURA_CLIENT_KEYS` (a comma separated list of Ed25519
 public keys so a key can be rotated without downtime; `MENURA_CLIENT_KEY` is read
 as a one element list), `MENURA_UDP_PORTS` (53,443; an empty value turns UDP off,
 and the greeting only advertises UDP when the list is not empty),
@@ -255,10 +256,11 @@ socket are all real; only the page and the service worker are absent.
   addresses behind one NAT share a bucket. Behind a proxy that terminates the
   connection the address the relay sees is the proxy, not the client: on the
   Northflank ingress one burst of twenty handshakes landed on four pods, so the
-  bucket filled four times and the limit diluted by the pod count. Reading
-  `X-Forwarded-For` would fix the key but the header does not exist until the
-  request is read, so that check has to move inside the handshake callback and it
-  is not done yet.
+  bucket filled four times and the limit diluted by the pod count. Set
+  `MENURA_TRUST_PROXY` behind that proxy: the request head is peeked
+  before the bucket runs, so the key becomes the last `X-Forwarded-For` hop.
+  The last one, not the first, because the edge appends and a client that sends
+  its own header only writes to the left of what the edge wrote.
 - Token budgets are per relay process and reset on restart. They are not a billing
   ledger, and the metrics listener is not published by the platform that runs the
   relay.

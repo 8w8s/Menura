@@ -48,6 +48,24 @@ async fn try_connect(url: &str) -> Result<Client, tokio_tungstenite::tungstenite
         .map(|(ws, _)| ws)
 }
 
+async fn connect_forwarded(
+    url: &str,
+    forwarded: &str,
+) -> Result<Client, tokio_tungstenite::tungstenite::Error> {
+    let mut request = url.into_client_request().expect("request");
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", HeaderValue::from_static("wisp"));
+    request.headers_mut().insert(
+        "x-forwarded-for",
+        HeaderValue::from_str(forwarded).expect("header"),
+    );
+    timeout(Duration::from_secs(5), connect_async(request))
+        .await
+        .expect("connect timeout")
+        .map(|(ws, _)| ws)
+}
+
 async fn connect(url: &str) -> Client {
     match try_connect(url).await {
         Ok(ws) => ws,
@@ -381,5 +399,38 @@ async fn an_empty_udp_allowlist_hides_the_capability() {
             stream: StreamId(1),
             reason: CloseReason::InvalidInfo
         }
+    );
+}
+
+#[tokio::test]
+async fn a_trusted_forwarding_header_keys_the_bucket() {
+    let port = server_with(|config| {
+        config.fairness = Some(Arc::new(Fairness::parse("1/60@0").expect("limit")));
+        config.trust_proxy = true;
+    })
+    .await;
+    let url = format!("ws://127.0.0.1:{port}/wisp");
+    assert!(connect_forwarded(&url, "203.0.113.7").await.is_ok());
+    assert!(
+        connect_forwarded(&url, "203.0.113.8").await.is_ok(),
+        "a different client has its own bucket"
+    );
+    assert!(
+        connect_forwarded(&url, "203.0.113.7").await.is_err(),
+        "the same client is refused even though the socket is shared"
+    );
+}
+
+#[tokio::test]
+async fn a_forwarding_header_is_ignored_without_the_flag() {
+    let port = server_with(|config| {
+        config.fairness = Some(Arc::new(Fairness::parse("1/60@0").expect("limit")));
+    })
+    .await;
+    let url = format!("ws://127.0.0.1:{port}/wisp");
+    assert!(connect_forwarded(&url, "203.0.113.7").await.is_ok());
+    assert!(
+        connect_forwarded(&url, "203.0.113.8").await.is_err(),
+        "the socket address is the key when the flag is off"
     );
 }

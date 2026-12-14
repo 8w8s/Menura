@@ -1,6 +1,7 @@
 //! Per-connection handshake, packet dispatch, priority lanes, resume registry.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -440,14 +441,42 @@ pub(crate) fn plain_reply(head: &str) -> Option<&'static str> {
     }
 }
 
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// The address a bucket is keyed on: the client behind one trusted proxy, else
+/// the socket peer.
+///
+/// The last entry of X-Forwarded-For is the one the edge appended, so a client
+/// that sends its own header cannot rotate its key. A chain of proxies keys on
+/// the closest hop, which is the safe direction.
+pub(crate) fn client_address(
+    head: &str,
+    trust_proxy: bool,
+    peer: Option<IpAddr>,
+) -> Option<IpAddr> {
+    if trust_proxy {
+        if let Some(address) = header_value(head, "x-forwarded-for")
+            .and_then(|value| value.rsplit(',').next())
+            .and_then(|last| last.trim().parse().ok())
+        {
+            return Some(address);
+        }
+    }
+    peer
+}
+
 fn head_complete(buf: &[u8]) -> bool {
     buf.windows(2).any(|w| w == b"\n\n") || buf.windows(4).any(|w| w == b"\r\n\r\n")
 }
 
-/// Answers a plain HTTP request on this connection and closes it. Returns true
-/// when the request was consumed here, false when it is a WebSocket upgrade the
-/// caller must carry on with.
-pub(crate) async fn answer_plain_probe(socket: &mut TcpStream) -> std::io::Result<bool> {
+/// Answers a plain HTTP request here, or hands the peeked head back when the
+/// request is a WebSocket upgrade the caller must carry on with.
+pub(crate) async fn answer_plain_probe(socket: &mut TcpStream) -> std::io::Result<Option<String>> {
     const HEAD_MAX: usize = 8192;
     let mut buf = [0u8; HEAD_MAX];
     let mut filled = 0;
@@ -460,24 +489,24 @@ pub(crate) async fn answer_plain_probe(socket: &mut TcpStream) -> std::io::Resul
                     break;
                 }
             }
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(None),
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     if filled == 0 {
-        return Ok(false);
+        return Ok(Some(String::new()));
     }
     let head = String::from_utf8_lossy(&buf[..filled]).into_owned();
     let Some(reply) = plain_reply(&head) else {
-        return Ok(false);
+        return Ok(Some(head));
     };
     let mut consumed = vec![0u8; filled];
     if socket.read_exact(&mut consumed).await.is_err() {
-        return Ok(false);
+        return Ok(Some(head));
     }
     socket.write_all(reply.as_bytes()).await?;
     let _ = socket.shutdown().await;
-    Ok(true)
+    Ok(None)
 }
 
 pub async fn serve(
@@ -492,9 +521,10 @@ pub async fn serve(
         .peer_addr()
         .map(|addr| addr.to_string())
         .unwrap_or_else(|_| "?".to_owned());
-    if answer_plain_probe(&mut socket).await? {
-        return Ok(());
-    }
+    let head = match answer_plain_probe(&mut socket).await? {
+        Some(head) => head,
+        None => return Ok(()),
+    };
     if Stats::get(&stats.connections_active) > config.max_connections {
         Stats::add(&stats.refused, 1);
         let _ = socket
@@ -504,8 +534,9 @@ pub async fn serve(
         return Ok(());
     }
     if let Some(fairness) = &config.fairness {
-        if let Ok(address) = socket.peer_addr() {
-            match fairness.admit_or_wait(address.ip()).await {
+        let peer = socket.peer_addr().ok().map(|address| address.ip());
+        if let Some(address) = client_address(&head, config.trust_proxy, peer) {
+            match fairness.admit_or_wait(address).await {
                 Ok(false) => {}
                 Ok(true) => Stats::add(&stats.rate_waited, 1),
                 Err(retry) => {

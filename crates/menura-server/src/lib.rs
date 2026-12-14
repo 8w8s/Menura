@@ -86,6 +86,8 @@ pub struct Config {
     pub tokens: Arc<Tokens>,
     /// Per address handshake fairness. Off when unset.
     pub fairness: Option<Arc<Fairness>>,
+    /// Key the bucket on the last X-Forwarded-For hop instead of the socket.
+    pub trust_proxy: bool,
     /// UDP ports a stream may reach. Empty disables UDP entirely.
     pub udp_ports: Vec<u16>,
     /// How long a UDP stream may stay silent before it is dropped.
@@ -131,6 +133,7 @@ impl Config {
             fairness: get("MENURA_RATE_LIMIT")
                 .map(|text| Fairness::parse(&text).map(Arc::new))
                 .transpose()?,
+            trust_proxy: get("MENURA_TRUST_PROXY").is_some(),
             udp_ports: ports_from(get("MENURA_UDP_PORTS").as_deref().unwrap_or("53,443")),
             udp_idle: Duration::from_secs(
                 get("MENURA_UDP_IDLE_SECS")
@@ -178,6 +181,7 @@ impl Config {
             client_keys: Vec::new(),
             tokens: Arc::new(Tokens::default()),
             fairness: None,
+            trust_proxy: false,
             udp_ports: vec![53, 443],
             udp_idle: Duration::from_secs(5),
             motd: "menura test relay".to_owned(),
@@ -350,5 +354,25 @@ mod tests {
             "GET /wisp HTTP/1.1\r\nHost: relay\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
         assert!(plain_reply(upgrade).is_none());
         assert!(plain_reply("GET / HTTP/1.1\r\nupgrade: WebSocket\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn the_forwarded_address_wins_only_when_trusted() {
+        use crate::session::client_address;
+
+        let peer = Some("10.0.0.1".parse().expect("peer"));
+        let single = "GET /wisp HTTP/1.1\r\nx-forwarded-for: 203.0.113.9\r\n\r\n";
+        let chain = "GET /wisp HTTP/1.1\r\nx-forwarded-for: 198.51.100.4, 203.0.113.9\r\n\r\n";
+        assert_eq!(
+            client_address(single, true, peer),
+            Some("203.0.113.9".parse().expect("forwarded"))
+        );
+        assert_eq!(
+            client_address(chain, true, peer),
+            Some("203.0.113.9".parse().expect("last hop")),
+            "a forged entry stays to the left of the one the edge wrote"
+        );
+        assert_eq!(client_address(single, false, peer), peer);
+        assert_eq!(client_address("GET / HTTP/1.1\r\n\r\n", true, peer), peer);
     }
 }
