@@ -23,6 +23,10 @@ pub const TTL: Duration = Duration::from_secs(10);
 /// Sockets kept across all hosts. A page cannot warm more than this.
 const POOL_MAX: usize = 64;
 
+/// Sockets kept per host and port. Without this one busy origin that a client
+/// keeps naming would own the whole pool and leave every other host cold.
+const PER_KEY_MAX: usize = 2;
+
 /// Longest a hint may spend dialling, so one slow host cannot hold a slot.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -65,14 +69,18 @@ impl Hints {
                     continue;
                 };
                 let _ = socket.set_nodelay(true);
+                if !self.put(host.to_ascii_lowercase(), *port, socket) {
+                    break;
+                }
                 Stats::add(&stats.hints_warmed, 1);
-                self.put(host.to_ascii_lowercase(), *port, socket);
                 break;
             }
         }
     }
 
-    fn put(&self, host: String, port: u16, socket: TcpStream) {
+    /// Parks a socket. Returns whether it was kept, so a full pool stops the
+    /// caller from dialling the rest of the packet for nothing.
+    fn put(&self, host: String, port: u16, socket: TcpStream) -> bool {
         let mut pool = self.pool.lock().expect("hints");
         let now = Instant::now();
         pool.retain(|_, list| {
@@ -81,11 +89,14 @@ impl Hints {
         });
         let total: usize = pool.values().map(Vec::len).sum();
         if total >= POOL_MAX {
-            return;
+            return false;
         }
-        pool.entry((host, port))
-            .or_default()
-            .push(Warm { socket, at: now });
+        let list = pool.entry((host, port)).or_default();
+        if list.len() >= PER_KEY_MAX {
+            return false;
+        }
+        list.push(Warm { socket, at: now });
+        true
     }
 
     /// A warm socket for this host, if one is still open.
@@ -152,5 +163,29 @@ mod tests {
             .warm(&[("127.0.0.1".to_owned(), 9)], &policy, &stats)
             .await;
         assert!(hints.take("127.0.0.1", 9).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn one_busy_host_cannot_own_the_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hints = Hints::new();
+        let policy = Policy::parse("127.0.0.1/32").expect("policy");
+        let stats = Stats::default();
+        let entry = ("127.0.0.1".to_owned(), port);
+        hints
+            .warm(
+                &[entry.clone(), entry.clone(), entry.clone(), entry],
+                &policy,
+                &stats,
+            )
+            .await;
+        assert!(hints.take("127.0.0.1", port).await.is_some());
+        assert!(hints.take("127.0.0.1", port).await.is_some());
+        assert!(
+            hints.take("127.0.0.1", port).await.is_none(),
+            "third socket was dialled"
+        );
+        assert_eq!(Stats::get(&stats.hints_warmed), PER_KEY_MAX as u64);
     }
 }
