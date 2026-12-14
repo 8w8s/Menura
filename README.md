@@ -57,7 +57,16 @@ quietly starting without key auth),
 arrive on exactly that path and everything else gets a 401: the one credential a
 browser can carry, because an engine client cannot send auth metadata),
 `MENURA_MAX_CONNECTIONS` (512, the cap on sessions open at once; handshakes above
-it get a 503 while plain health probes still answer 200), `MENURA_RESUME_TTL_SECS` (30),
+it get a 503 while plain health probes still answer 200), `MENURA_TOKENS` (named
+bearer tokens as `name:secret:expiry:budget`, comma separated, read from the
+`token` query parameter; expiry is epoch seconds or `-` for never, budget is MiB
+or `-` for unmetered, and a secret shorter than 16 characters stops startup),
+`MENURA_RATE_LIMIT` (`<count>/<secs>@<max_wait_ms>` of handshakes per client
+address, off unless set), `MENURA_CLIENT_KEYS` (a comma separated list of Ed25519
+public keys so a key can be rotated without downtime; `MENURA_CLIENT_KEY` is read
+as a one element list), `MENURA_UDP_PORTS` (53,443; an empty value turns UDP off,
+and the greeting only advertises UDP when the list is not empty),
+`MENURA_UDP_IDLE_SECS` (60), `MENURA_RESUME_TTL_SECS` (30),
 `MENURA_DISABLE_EXTENSIONS` (advertise stock only), `MENURA_EGRESS_ALLOW`
 (comma separated CIDRs added to the default), `MENURA_EGRESS_OPEN` (no egress
 check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
@@ -81,7 +90,28 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
   `menura_streams_total`, `menura_bytes_from_clients`, `menura_bytes_to_clients`,
   `menura_resumes`, `menura_auth_rejections`, `menura_egress_blocks`,
   `menura_early_streams` (streams that wrote before CONTINUE),
-  `menura_uptime_seconds`.
+  `menura_token_rejections`, `menura_token_quota_hits`, `menura_rate_waits`,
+  `menura_rate_refusals`, `menura_udp_streams`, `menura_udp_blocked`,
+  `menura_datagrams_up`, `menura_datagrams_down`, `menura_uptime_seconds`.
+- `MENURA_TOKENS` turns the relay from one shared URL secret into a set of named
+  credentials. A token is taken from the `token` query parameter, because a
+  websocket upgrade from a service worker cannot carry an auth header, and a
+  missing, unknown or expired token is answered with 401 before the upgrade. The
+  budget is charged in both directions and a session that crosses it is closed
+  with 0x49 throttled: one leaked link cannot burn the relay bandwidth. The expiry
+  is also a live timer, so a token that runs out mid session stops there. An empty
+  `MENURA_TOKENS` keeps the path secret as the only credential.
+- `MENURA_RATE_LIMIT` is a token bucket per client address in front of the
+  websocket handshake: a burst is served, a short bucket waits inside the allowed
+  window, and only what is left over is refused, with `retry-after`. It is off by
+  default, so a relay that never set it behaves exactly as before.
+- UDP CONNECT is supported for the ports in `MENURA_UDP_PORTS`, behind the same
+  egress policy as TCP (the check runs on the resolved addresses, so a name that
+  points at loopback is blocked). A datagram stream gets its CONTINUE like any
+  other, carries no flow credit and no replay, and one datagram cannot exceed
+  65507 bytes. Silence for `MENURA_UDP_IDLE_SECS` closes the stream with 0x47.
+  DNS over the tunnel and QUIC to an origin work through it. A port outside the
+  list is closed with 0x41.
 - A v1 client on a relay that has any credential configured is refused instead
   of being upgraded to an unauthenticated stream. Before this round the check
   only looked at `MENURA_PASSWORD`, so a key only relay opened v1 streams for
@@ -99,44 +129,6 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
   to five seconds for the active connection count to reach zero. It cannot keep
   an upstream socket alive across a restart: resume covers a lost websocket, not
   a lost process.
-
-## Run it as a container
-
-`Dockerfile` builds the relay from the workspace, so the shipped binary matches
-`Cargo.lock`, and `docker-entrypoint.sh` maps a platform `PORT` onto
-`MENURA_LISTEN=0.0.0.0:$PORT`:
-
-    docker build -t menura-relay .
-    docker run --rm -p 8080:8080 \
-      -e MENURA_PATH=/your-path-secret \
-      -e MENURA_MAX_CONNECTIONS=128 \
-      menura-relay
-
-The image runs as uid 10001 and exposes 8080 (the websocket relay) and 9090
-(`GET /metrics`). There is no TLS in the image on purpose: a platform edge
-terminates TLS and forwards the `wss://` upgrade, which is what Render and
-Northflank do.
-
-Plain HTTP probes get an answer instead of a failed handshake: `GET /` and
-`GET /healthz` return 200 with `ok`, so a platform health check passes before
-any client connects. Anything else that is not an upgrade gets 404, and an
-upgrade on the wrong path (with `MENURA_PATH` set) gets 401.
-
-For a relay that is reachable from the internet, set `MENURA_PATH`. An engine
-client cannot send auth metadata, so the path is the one credential a browser
-can carry, and the whole URL has to be treated as the secret. Leave
-`MENURA_EGRESS_OPEN` unset: the deny by default policy already allows every
-public address, and the switch only removes the guard on loopback, private and
-CGNAT targets.
-
-### Pointing a client at it
-
-In the Xylene debug menu, set the WISP transport to `menura` and put the URL in
-"Menura server", for example `wss://relay.example.com/your-path-secret`. The
-mode comes from the offered subprotocol, not from the path: offering `wisp`
-alone gets a stock session, offering `wisp` and then `wisp+menura` gets the
-extension set. Clients offer `wisp` first on purpose, so a relay without Menura
-support still answers.
 
 ## End to end run
 
@@ -240,9 +232,13 @@ socket are all real; only the page and the service worker are absent.
 - No real browser page load. The wasm module is executed by node with a real
   WebSocket, which covers the wasm boundary, the protocol and the relay, but not
   a service worker, a page, or a browser's websocket implementation.
-- No UDP: the server does not advertise it and rejects UDP CONNECT with 0x41.
-- Key auth verifies Ed25519 signatures against a single configured public key. No
-  key rotation, no revocation list, no multiple keys.
+- UDP is relay terminated and stateless per datagram: there is no credit, no
+  retry and no ordering, so a lost datagram is lost. The port allowlist is one
+  list for the whole relay, not per token.
+- Key auth verifies Ed25519 signatures against the configured keys. Several keys
+  can be listed at once, which is enough to rotate one, but there is no revocation
+  list, no per key identity and no wire level KEY_ROTATION extension: a removed
+  key simply stops verifying.
 - Replay is bounded at 256 KiB per stream. A client that falls further behind
   than that gets CLOSE 0x42 and has to reconnect the stream from scratch.
 - The client send window is 256 KiB per stream. A caller that writes faster than
@@ -254,9 +250,12 @@ socket are all real; only the page and the service worker are absent.
 - The egress policy is a connect time filter, not a sandbox: it checks the
   address it is about to dial and it does not stop an upstream from redirecting
   or proxying further. It has no per client allowlist.
-- No rate limit. `MENURA_MAX_STREAMS` is per connection and
-  `MENURA_MAX_CONNECTIONS` caps the whole relay, but a client that opens many
-  connections in a burst is refused, never slowed down.
+- The fairness bucket is per client address at the handshake, so it does not
+  shape an already open session. It is off unless `MENURA_RATE_LIMIT` is set, and
+  addresses behind one NAT share a bucket.
+- Token budgets are per relay process and reset on restart. They are not a billing
+  ledger, and the metrics listener is not published by the platform that runs the
+  relay.
 - Throughput and latency numbers are loopback, plus one run at 40 ms RTT and
   0.5 % loss. Nothing here measures a real browser or a real network path.
 - Server side TLS termination, compression, multipath and no_std are deliberate

@@ -1,6 +1,7 @@
 //! Per-connection handshake, packet dispatch, priority lanes, resume registry.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,8 @@ use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 
 use crate::metrics::Stats;
 use crate::stream::{self, Offsets, StreamCmd, StreamHandle};
+use crate::tokens::{now_epoch, Grant};
+use crate::udp;
 use crate::Config;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -85,6 +88,10 @@ pub struct SessionShared {
     registered: bool,
     stats: Arc<Stats>,
     state: Mutex<State>,
+    /// The token this session was admitted under, set once after the INFO.
+    grant: std::sync::OnceLock<Arc<Grant>>,
+    /// Latched when the token budget runs out, so the hot paths read one flag.
+    budget_hit: AtomicBool,
 }
 
 impl SessionShared {
@@ -99,6 +106,8 @@ impl SessionShared {
             token,
             registered,
             stats,
+            grant: std::sync::OnceLock::new(),
+            budget_hit: AtomicBool::new(false),
             state: Mutex::new(State {
                 lanes: None,
                 streams: HashMap::new(),
@@ -111,6 +120,23 @@ impl SessionShared {
                 max_streams: config.max_streams,
             }),
         }
+    }
+
+    /// Books bytes against the token budget, in both directions.
+    fn charge(&self, bytes: u64) -> bool {
+        let Some(grant) = self.grant.get() else {
+            return true;
+        };
+        if grant.charge(bytes) {
+            return true;
+        }
+        self.budget_hit.store(true, Ordering::Relaxed);
+        false
+    }
+
+    /// True once this session owes more than its token paid for.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget_hit.load(Ordering::Relaxed)
     }
 
     pub const fn token(&self) -> &[u8; RESUME_TOKEN_LEN] {
@@ -213,6 +239,23 @@ impl SessionShared {
     }
 
     pub async fn emit_data(&self, id: StreamId, chunk: Vec<u8>) {
+        if self.budget_hit.load(Ordering::Relaxed) {
+            return;
+        }
+        if !self.charge(chunk.len() as u64) {
+            Stats::add(&self.stats.quota_hits, 1);
+            // One close, then every later emit returns at the flag above, so a
+            // busy upstream cannot flood a budget that is already spent.
+            self.enqueue_system(
+                Packet::Close {
+                    stream: StreamId::HANDSHAKE,
+                    reason: CloseReason::Throttled,
+                }
+                .encode(),
+            )
+            .await;
+            return;
+        }
         let lane = self.lane_of(id).await;
         let packet = Packet::Data {
             stream: id,
@@ -460,6 +503,25 @@ pub async fn serve(
         let _ = socket.shutdown().await;
         return Ok(());
     }
+    if let Some(fairness) = &config.fairness {
+        if let Ok(address) = socket.peer_addr() {
+            match fairness.admit_or_wait(address.ip()).await {
+                Ok(false) => {}
+                Ok(true) => Stats::add(&stats.rate_waited, 1),
+                Err(retry) => {
+                    Stats::add(&stats.refused, 1);
+                    Stats::add(&stats.rate_refused, 1);
+                    let seconds = (retry.as_secs_f64().ceil() as u64).max(1);
+                    let reply = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nretry-after: {seconds}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    return Ok(());
+                }
+            }
+        }
+    }
     let max_frame_bytes = config.max_frame_bytes;
     let limits = Some(WebSocketConfig {
         max_message_size: Some(max_frame_bytes),
@@ -471,6 +533,10 @@ pub async fn serve(
     let menura_enabled = config.menura;
     let path = config.path.clone();
     let refused = stats.clone();
+    let token_table = config.tokens.clone();
+    let grant_cell: Arc<std::sync::Mutex<Option<Arc<Grant>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let grant_in = grant_cell.clone();
     let ws = accept_hdr_async_with_config(
         socket,
         move |request: &Request, mut response: Response| {
@@ -481,6 +547,26 @@ pub async fn serve(
                         .status(401u16)
                         .body(Some("wrong path\n".to_owned()))
                         .expect("static 401"));
+                }
+            }
+            if !token_table.is_empty() {
+                let secret = request.uri().query().and_then(|query| {
+                    query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("token="))
+                });
+                match secret.and_then(|secret| token_table.find(secret)) {
+                    Some(grant) if !grant.expired(now_epoch()) => {
+                        *grant_in.lock().expect("grant") = Some(grant);
+                    }
+                    _ => {
+                        Stats::add(&refused.refused, 1);
+                        Stats::add(&refused.token_rejected, 1);
+                        return Err(Response::builder()
+                            .status(401u16)
+                            .body(Some("bad token\n".to_owned()))
+                            .expect("static 401"));
+                    }
                 }
             }
             let mut text = String::new();
@@ -500,6 +586,7 @@ pub async fn serve(
     )
     .await?;
 
+    let grant = grant_cell.lock().expect("grant").clone();
     let offered = offered.lock().expect("offered").clone();
     let tokens: Vec<&str> = offered.split(',').map(str::trim).collect();
     let menura = menura_enabled && tokens.contains(&"wisp+menura");
@@ -520,7 +607,7 @@ pub async fn serve(
     let (sink, mut source): (Sink, Source) = ws.split();
     let mut sink = Some(sink);
 
-    let challenge = config.client_key.map(|_| {
+    let challenge = (!config.client_keys.is_empty()).then(|| {
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
         bytes
@@ -533,7 +620,7 @@ pub async fn serve(
             } else {
                 MenuraExtensions::none()
             },
-            false,
+            !config.udp_ports.is_empty(),
             Some(&config.motd),
             config.password.is_some(),
             challenge.as_ref().map(|bytes| &bytes[..]),
@@ -613,7 +700,7 @@ pub async fn serve(
                             return Ok(());
                         }
                     }
-                    if let Some(expected) = &config.client_key {
+                    if !config.client_keys.is_empty() {
                         let entries = decode_extensions(extensions)?;
                         let Some(entry) = entries.iter().find(|entry| entry.id == EXT_KEY) else {
                             reject(&mut sink, &stats, CloseReason::AuthRequired).await?;
@@ -624,7 +711,9 @@ pub async fn serve(
                                 let Some(challenge) = challenge.as_ref() else {
                                     return false;
                                 };
-                                if algorithm != ALG_ED25519 || public_key != *expected {
+                                if algorithm != ALG_ED25519
+                                    || !config.client_keys.contains(&public_key)
+                                {
                                     return false;
                                 }
                                 let Ok(key) = VerifyingKey::from_bytes(&public_key) else {
@@ -697,6 +786,29 @@ pub async fn serve(
                             .encode(),
                         )
                         .await;
+                    if let Some(grant) = grant.clone() {
+                        let _ = shared.grant.set(grant);
+                    }
+                    if let Some(deadline) = grant.as_ref().map(|grant| grant.expires_at()) {
+                        if deadline != 0 {
+                            let session = shared.clone();
+                            tokio::spawn(async move {
+                                let now = now_epoch();
+                                if deadline > now {
+                                    tokio::time::sleep(Duration::from_secs(deadline - now)).await;
+                                }
+                                session
+                                    .enqueue_system(
+                                        Packet::Close {
+                                            stream: StreamId::HANDSHAKE,
+                                            reason: CloseReason::AuthRequired,
+                                        }
+                                        .encode(),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
                     session = Some(shared);
                 }
                 Ok(Packet::Connect {
@@ -706,7 +818,11 @@ pub async fn serve(
                     hostname,
                 }) => {
                     if kind == StreamType::Udp {
-                        if let Some(shared) = &session {
+                        let Some(shared) = session.clone() else {
+                            continue;
+                        };
+                        if !config.udp_ports.contains(&port) {
+                            Stats::add(&shared.stats().udp_blocked, 1);
                             shared
                                 .enqueue_system(
                                     Packet::Close {
@@ -716,7 +832,62 @@ pub async fn serve(
                                     .encode(),
                                 )
                                 .await;
+                            continue;
                         }
+                        let limit = shared.state.lock().await.max_streams;
+                        if shared.state.lock().await.streams.len() >= limit || shared.over_budget()
+                        {
+                            shared
+                                .enqueue_system(
+                                    Packet::Close {
+                                        stream,
+                                        reason: CloseReason::Throttled,
+                                    }
+                                    .encode(),
+                                )
+                                .await;
+                            continue;
+                        }
+                        Stats::add(&shared.stats().streams_total, 1);
+                        Stats::add(&shared.stats().udp_streams, 1);
+                        let (command, receiver) = mpsc::channel(64);
+                        let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));
+                        let early = Arc::new(stream::Early::default());
+                        // Datagrams carry no credit, so the stream is open from
+                        // the start and the early rule does not apply.
+                        early.mark_opened();
+                        let epoch = {
+                            let mut state = shared.state.lock().await;
+                            if let Some(old) = state.streams.remove(&stream.0) {
+                                let _ = old.cmd.try_send(StreamCmd::Close);
+                            }
+                            let epoch = state.next_epoch;
+                            state.next_epoch = epoch.wrapping_add(1);
+                            state.streams.insert(
+                                stream.0,
+                                StreamHandle {
+                                    cmd: command,
+                                    early,
+                                    priority: Priority::Other,
+                                    offsets,
+                                    epoch,
+                                    udp: true,
+                                },
+                            );
+                            epoch
+                        };
+                        udp::spawn(
+                            shared.clone(),
+                            udp::UdpSpec {
+                                id: stream,
+                                host: hostname.to_owned(),
+                                port,
+                                egress: config.egress.clone(),
+                                idle: config.udp_idle,
+                                epoch,
+                            },
+                            receiver,
+                        );
                         continue;
                     }
                     if session.is_none() {
@@ -724,7 +895,7 @@ pub async fn serve(
                         // key auth. With a key configured, the only honest
                         // answer is to refuse the stream instead of opening it
                         // without authentication.
-                        if config.password.is_some() || config.client_key.is_some() {
+                        if config.password.is_some() || !config.client_keys.is_empty() {
                             reject(&mut sink, &stats, CloseReason::AuthRequired).await?;
                             return Ok(());
                         }
@@ -737,6 +908,9 @@ pub async fn serve(
                         ));
                         if let Some(sink) = sink.take() {
                             attach(&created, sink, false).await;
+                        }
+                        if let Some(grant) = grant.clone() {
+                            let _ = created.grant.set(grant);
                         }
                         session = Some(created);
                     }
@@ -789,6 +963,7 @@ pub async fn serve(
                                 priority: Priority::Other,
                                 offsets: offsets.clone(),
                                 epoch,
+                                udp: false,
                             },
                         );
                         epoch
@@ -803,16 +978,20 @@ pub async fn serve(
                         let state = shared.state.lock().await;
                         (
                             state.native,
-                            state
-                                .streams
-                                .get(&stream.0)
-                                .map(|handle| (handle.cmd.clone(), handle.early.clone())),
+                            state.streams.get(&stream.0).map(|handle| {
+                                (handle.cmd.clone(), handle.early.clone(), handle.udp)
+                            }),
                         )
                     };
-                    let Some((command, early)) = handle else {
+                    let Some((command, early, udp)) = handle else {
                         continue;
                     };
-                    if !early.opened() {
+                    if !shared.charge(payload.len() as u64) {
+                        Stats::add(&shared.stats().quota_hits, 1);
+                        protocol_error(&session, CloseReason::Throttled).await;
+                        break;
+                    }
+                    if !udp && !early.opened() {
                         // Before CONTINUE the stream has no credit to spend, so
                         // only a client that asked for NATIVE may write here and
                         // only inside the early budget. Anything else would let

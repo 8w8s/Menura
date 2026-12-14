@@ -30,6 +30,22 @@ pub struct Stats {
     pub blocked: AtomicU64,
     /// Handshakes refused by the connection cap or a wrong path.
     pub refused: AtomicU64,
+    /// Handshakes refused because the token was missing, unknown or expired.
+    pub token_rejected: AtomicU64,
+    /// Sessions that spent their token byte budget and were cut off.
+    pub quota_hits: AtomicU64,
+    /// Handshakes that were served after waiting inside the fairness window.
+    pub rate_waited: AtomicU64,
+    /// Handshakes refused by the fairness bucket.
+    pub rate_refused: AtomicU64,
+    /// UDP streams opened.
+    pub udp_streams: AtomicU64,
+    /// UDP streams refused by the port allowlist or the egress policy.
+    pub udp_blocked: AtomicU64,
+    /// Datagrams written upstream.
+    pub datagrams_up: AtomicU64,
+    /// Datagrams read from upstream and sent to clients.
+    pub datagrams_down: AtomicU64,
 }
 
 impl Default for Stats {
@@ -52,6 +68,14 @@ impl Stats {
             rejects_auth: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            token_rejected: AtomicU64::new(0),
+            quota_hits: AtomicU64::new(0),
+            rate_waited: AtomicU64::new(0),
+            rate_refused: AtomicU64::new(0),
+            udp_streams: AtomicU64::new(0),
+            udp_blocked: AtomicU64::new(0),
+            datagrams_up: AtomicU64::new(0),
+            datagrams_down: AtomicU64::new(0),
         }
     }
 
@@ -140,6 +164,54 @@ impl Stats {
             "Upstream targets refused by the egress policy",
             "counter",
             Self::get(&self.blocked),
+        );
+        line(
+            "menura_token_rejections",
+            "Handshakes refused by a missing, unknown or expired token",
+            "counter",
+            Self::get(&self.token_rejected),
+        );
+        line(
+            "menura_token_quota_hits",
+            "Sessions cut off by their token byte budget",
+            "counter",
+            Self::get(&self.quota_hits),
+        );
+        line(
+            "menura_rate_waits",
+            "Handshakes served after waiting inside the fairness window",
+            "counter",
+            Self::get(&self.rate_waited),
+        );
+        line(
+            "menura_rate_refusals",
+            "Handshakes refused by the fairness bucket",
+            "counter",
+            Self::get(&self.rate_refused),
+        );
+        line(
+            "menura_udp_streams",
+            "UDP streams opened",
+            "counter",
+            Self::get(&self.udp_streams),
+        );
+        line(
+            "menura_udp_blocked",
+            "UDP streams refused by the port allowlist or the egress policy",
+            "counter",
+            Self::get(&self.udp_blocked),
+        );
+        line(
+            "menura_datagrams_up",
+            "Datagrams written upstream",
+            "counter",
+            Self::get(&self.datagrams_up),
+        );
+        line(
+            "menura_datagrams_down",
+            "Datagrams read from upstream and sent to clients",
+            "counter",
+            Self::get(&self.datagrams_down),
         );
         line(
             "menura_uptime_seconds",

@@ -1,5 +1,6 @@
 //! Upstream socket tasks: byte accounting, credit, offsets.
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +24,7 @@ const ACK_EVERY: u64 = 64 * 1024;
 /// by four against the old 16 KiB.
 const READ_CHUNK: usize = 64 * 1024;
 /// How many resolved addresses to try before giving up.
-const CONNECT_ATTEMPTS: usize = 4;
+pub(crate) const CONNECT_ATTEMPTS: usize = 4;
 /// Request bytes a client may hand over before the relay answers CONTINUE.
 ///
 /// Without this the extension is a licence to queue unbounded bytes for a host
@@ -96,6 +97,10 @@ pub struct StreamHandle {
     /// if it still owns the id, so a reused id is not killed by the previous
     /// stream's shutdown.
     pub epoch: u64,
+    /// A datagram stream: no credit, no replay, no early data rule. A stock
+    /// client writes on a UDP stream before CONTINUE, so the relay must accept
+    /// that without NATIVE.
+    pub udp: bool,
 }
 
 pub struct StreamSpec {
@@ -212,29 +217,38 @@ fn connect_reason(error: &std::io::Error) -> CloseReason {
     }
 }
 
-/// Resolves the target, applies the egress policy to the *resolved* addresses,
-/// and connects to the first one that answers.
+/// Resolves the target and keeps the addresses the egress policy allows.
 ///
 /// The policy check has to happen after resolution: a hostname that points at
 /// 127.0.0.1 or at 169.254.169.254 has to be refused the same way a literal one
 /// is, and a name with several addresses must not sneak past because only the
-/// first one was inspected.
-async fn connect_upstream(spec: &StreamSpec, stats: &Stats) -> Result<TcpStream, CloseReason> {
-    let Ok(resolved) = tokio::net::lookup_host((spec.host.as_str(), spec.port)).await else {
+/// first one was inspected. UDP streams go through this same gate.
+pub(crate) async fn allowed_addresses(
+    host: &str,
+    port: u16,
+    egress: &Policy,
+    stats: &Stats,
+) -> Result<Vec<SocketAddr>, CloseReason> {
+    let Ok(resolved) = tokio::net::lookup_host((host, port)).await else {
         return Err(CloseReason::Unreachable);
     };
-    let resolved: Vec<_> = resolved.collect();
+    let resolved: Vec<SocketAddr> = resolved.collect();
     if resolved.is_empty() {
         return Err(CloseReason::Unreachable);
     }
-    let allowed: Vec<_> = resolved
+    let allowed: Vec<SocketAddr> = resolved
         .into_iter()
-        .filter(|address| spec.egress.permits(address.ip()))
+        .filter(|address| egress.permits(address.ip()))
         .collect();
     if allowed.is_empty() {
         Stats::add(&stats.blocked, 1);
         return Err(CloseReason::Blocked);
     }
+    Ok(allowed)
+}
+
+async fn connect_upstream(spec: &StreamSpec, stats: &Stats) -> Result<TcpStream, CloseReason> {
+    let allowed = allowed_addresses(&spec.host, spec.port, &spec.egress, stats).await?;
     let mut reason = CloseReason::Unreachable;
     for address in allowed.into_iter().take(CONNECT_ATTEMPTS) {
         match timeout(Duration::from_secs(15), TcpStream::connect(address)).await {

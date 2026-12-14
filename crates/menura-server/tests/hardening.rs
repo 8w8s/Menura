@@ -185,7 +185,7 @@ async fn a_v1_client_cannot_skip_key_auth() {
     let echo = echo_server().await;
     let (port, stats) = relay_with(|config| {
         config.password = None;
-        config.client_key = Some([7u8; 32]);
+        config.client_keys = vec![[7u8; 32]];
     })
     .await;
     let mut ws = connect_v1(port).await;

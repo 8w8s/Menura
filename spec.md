@@ -77,7 +77,7 @@ survive a Menura INFO, and how future extensions stay additive.
 
 | Id | Name | Direction | Meaning |
 | --- | --- | --- | --- |
-| 0x01 | UDP | both | UDP streams are supported |
+| 0x01 | UDP | both | UDP streams are supported; the server advertises it only when it will accept one |
 | 0x02 | PASSWORD | both | password auth; server metadata byte 1 = required, client metadata = `len u8, username, password` |
 | 0x03 | KEY | both | key auth; server metadata = `required u8, algorithms u8, challenge`, client metadata = `len u8, username, algorithm u8, public_key[32], signature[64]` |
 | 0x04 | MOTD | server | UTF-8 message of the day |
@@ -331,9 +331,11 @@ meaning.
 
 ## 14. Not in this version
 
-UDP beyond stock WISP, tunnel compression, server side TLS termination,
-multipath upstreams, key rotation, replay buffers larger than 256 KiB, and server
-side deduplication of client bytes across a resume.
+Tunnel compression, server side TLS termination, multipath upstreams, wire level
+key rotation, replay buffers larger than 256 KiB, and server side deduplication of
+client bytes across a resume. UDP is stock WISP, so it is implemented rather than
+extended: the relay advertises 0x01 and accepts UDP CONNECT for its configured
+ports, with the same egress policy as TCP.
 
 ## 15. NativeTransit (0x48)
 

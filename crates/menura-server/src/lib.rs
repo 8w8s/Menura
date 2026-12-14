@@ -4,12 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use menura_core::Policy;
+
+use crate::fairness::Fairness;
+use crate::tokens::Tokens;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+pub mod fairness;
 pub mod metrics;
 pub mod session;
 pub mod stream;
+pub mod tokens;
+pub mod udp;
 
 fn parse_key(text: &str) -> Option<[u8; 32]> {
     let text = text.trim();
@@ -23,17 +29,34 @@ fn parse_key(text: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
-/// Reads the configured public key.
+/// Reads the configured public keys.
 ///
 /// An operator who set `MENURA_CLIENT_KEY` expects key auth, so a typo has to
 /// stop the relay instead of quietly leaving it without auth.
-fn client_key_from(value: Option<&str>) -> Result<Option<[u8; 32]>, String> {
-    match value {
-        Some(text) if !text.trim().is_empty() => parse_key(text)
-            .map(Some)
-            .ok_or_else(|| format!("MENURA_CLIENT_KEY must be 64 hex characters, got {text:?}")),
-        _ => Ok(None),
+fn client_keys_from(value: Option<&str>) -> Result<Vec<[u8; 32]>, String> {
+    let Some(text) = value else {
+        return Ok(Vec::new());
+    };
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    for entry in text
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let key = parse_key(entry)
+            .ok_or_else(|| format!("MENURA_CLIENT_KEY must be 64 hex characters, got {entry:?}"))?;
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
     }
+    Ok(keys)
+}
+
+/// UDP ports a stream may reach, from a comma separated list.
+fn ports_from(text: &str) -> Vec<u16> {
+    text.split(',')
+        .filter_map(|entry| entry.trim().parse::<u16>().ok())
+        .collect()
 }
 
 /// Normalises the optional path a websocket upgrade has to arrive on.
@@ -58,7 +81,15 @@ pub struct Config {
     pub listen: String,
     pub username: String,
     pub password: Option<String>,
-    pub client_key: Option<[u8; 32]>,
+    pub client_keys: Vec<[u8; 32]>,
+    /// Named bearer tokens. Empty means the path secret is the only credential.
+    pub tokens: Arc<Tokens>,
+    /// Per address handshake fairness. Off when unset.
+    pub fairness: Option<Arc<Fairness>>,
+    /// UDP ports a stream may reach. Empty disables UDP entirely.
+    pub udp_ports: Vec<u16>,
+    /// How long a UDP stream may stay silent before it is dropped.
+    pub udp_idle: Duration,
     pub motd: String,
     pub buffer_packets: u32,
     pub window_bytes: u32,
@@ -91,7 +122,21 @@ impl Config {
             listen: get("MENURA_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".to_owned()),
             username: get("MENURA_USERNAME").unwrap_or_else(|| "menura".to_owned()),
             password: get("MENURA_PASSWORD"),
-            client_key: client_key_from(get("MENURA_CLIENT_KEY").as_deref())?,
+            client_keys: client_keys_from(
+                get("MENURA_CLIENT_KEY")
+                    .or_else(|| get("MENURA_CLIENT_KEYS"))
+                    .as_deref(),
+            )?,
+            tokens: Arc::new(Tokens::parse(get("MENURA_TOKENS").as_deref())?),
+            fairness: get("MENURA_RATE_LIMIT")
+                .map(|text| Fairness::parse(&text).map(Arc::new))
+                .transpose()?,
+            udp_ports: ports_from(get("MENURA_UDP_PORTS").as_deref().unwrap_or("53,443")),
+            udp_idle: Duration::from_secs(
+                get("MENURA_UDP_IDLE_SECS")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(60),
+            ),
             motd: get("MENURA_MOTD").unwrap_or_else(|| "menura relay".to_owned()),
             buffer_packets: get("MENURA_BUFFER_PACKETS")
                 .and_then(|value| value.parse().ok())
@@ -130,7 +175,11 @@ impl Config {
             listen: "127.0.0.1:0".to_owned(),
             username: "menura".to_owned(),
             password: Some("secret".to_owned()),
-            client_key: None,
+            client_keys: Vec::new(),
+            tokens: Arc::new(Tokens::default()),
+            fairness: None,
+            udp_ports: vec![53, 443],
+            udp_idle: Duration::from_secs(5),
             motd: "menura test relay".to_owned(),
             buffer_packets: 64,
             window_bytes: 64 * 1024,
@@ -212,7 +261,7 @@ pub async fn run_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_key_from, parse_key};
+    use super::{client_keys_from, parse_key, ports_from};
 
     #[test]
     fn parse_key_needs_exactly_sixty_four_hex_characters() {
@@ -227,14 +276,34 @@ mod tests {
 
     #[test]
     fn a_bad_configured_key_stops_startup_instead_of_dropping_auth() {
-        assert_eq!(client_key_from(None), Ok(None));
-        assert_eq!(client_key_from(Some("   ")), Ok(None));
+        assert_eq!(client_keys_from(None), Ok(Vec::new()));
+        assert_eq!(client_keys_from(Some("   ")), Ok(Vec::new()));
         assert_eq!(
-            client_key_from(Some(&"cd".repeat(32))),
-            Ok(Some([0xcd; 32]))
+            client_keys_from(Some(&"cd".repeat(32))),
+            Ok(vec![[0xcd; 32]])
         );
-        assert!(client_key_from(Some("not-hex")).is_err());
-        assert!(client_key_from(Some(&"ab".repeat(31))).is_err());
+        assert!(client_keys_from(Some("not-hex")).is_err());
+        assert!(client_keys_from(Some(&"ab".repeat(31))).is_err());
+    }
+
+    #[test]
+    fn overlapping_keys_let_a_relay_rotate_without_a_downtime() {
+        let text = format!("{},{}", "ab".repeat(32), "cd".repeat(32));
+        let keys = client_keys_from(Some(&text)).expect("keys");
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&[0xab; 32]));
+        assert!(keys.contains(&[0xcd; 32]));
+        // A key listed twice is one key.
+        let doubled = format!("{text},{}", "ab".repeat(32));
+        assert_eq!(client_keys_from(Some(&doubled)).expect("keys").len(), 2);
+    }
+
+    #[test]
+    fn the_udp_port_list_ignores_noise_and_keeps_the_numbers() {
+        assert_eq!(ports_from("53,443"), vec![53, 443]);
+        assert_eq!(ports_from(" 53 , 443 , "), vec![53, 443]);
+        assert_eq!(ports_from(""), Vec::<u16>::new());
+        assert_eq!(ports_from("53,nope,443"), vec![53, 443]);
     }
 
     #[test]

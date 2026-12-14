@@ -430,7 +430,7 @@ async fn key_server(public_key: [u8; 32]) -> u16 {
     let port = listener.local_addr().expect("addr").port();
     let mut config = Config::test_default();
     config.password = None;
-    config.client_key = Some(public_key);
+    config.client_keys = vec![public_key];
     tokio::spawn(menura_server::run(listener, config));
     port
 }

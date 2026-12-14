@@ -17,8 +17,23 @@ async fn main() -> std::io::Result<()> {
     if let Some(addr) = &config.metrics {
         println!("menura-server metrics on {addr}");
     }
-    if config.password.is_none() && config.client_key.is_none() {
+    if config.password.is_none() && config.client_keys.is_empty() {
         eprintln!("menura-server has no credentials configured");
+    }
+    if config.client_keys.len() > 1 {
+        println!("menura-server client keys: {}", config.client_keys.len());
+    }
+    if !config.tokens.is_empty() {
+        println!("menura-server tokens: {}", config.tokens.names());
+    }
+    if let Some(fairness) = &config.fairness {
+        println!("menura-server rate limit {}", fairness.describe());
+    }
+    if config.udp_ports.is_empty() {
+        println!("menura-server udp disabled");
+    } else {
+        let ports: Vec<String> = config.udp_ports.iter().map(u16::to_string).collect();
+        println!("menura-server udp ports {}", ports.join(","));
     }
     let registry = Arc::new(Registry::default());
     let stats = Arc::new(Stats::new());
