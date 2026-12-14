@@ -270,7 +270,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "menura-bench"
-version = "0.1.1-alpha"
+version = "0.1.2-alpha"
 dependencies = [
  "futures-util",
  "menura-core",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "menura-client"
-version = "0.1.1-alpha"
+version = "0.1.2-alpha"
 dependencies = [
  "js-sys",
  "menura-core",
@@ -291,11 +291,11 @@ dependencies = [
 
 [[package]]
 name = "menura-core"
-version = "0.1.1-alpha"
+version = "0.1.2-alpha"
 
 [[package]]
 name = "menura-server"
-version = "0.1.1-alpha"
+version = "0.1.2-alpha"
 dependencies = [
  "ed25519-dalek",
  "futures-util",
