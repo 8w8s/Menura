@@ -862,7 +862,6 @@ pub async fn serve(
                     };
                     Stats::add(&shared.stats().hint_packets, 1);
                     let Ok(entries) = menura_core::decode_hints(body) else {
-                        protocol_error(&session, CloseReason::ClientError).await;
                         protocol_broken = true;
                         continue;
                     };

@@ -387,12 +387,16 @@ Rules, all of them load bearing:
    so a hint cannot reach loopback, private, CGNAT or any other non public
    address that a CONNECT could not reach.
 4. Every entry is dialled, never forwarded, and no result is reported back: no
-   packet, no reason, no timing hint. The pool cannot be used as a port scanner.
+   packet, no reason. Reuse does change the latency of the CONNECT that follows a
+   hint, so a client can tell a warm socket from a cold one. What it never gets
+   is a per entry answer: a refused hint, a dropped hint and an allowed one look
+   the same.
 5. Caps: 16 entries per packet, 64 entries per session, 64 sockets in the pool
    across all hosts, 10 second lifetime, 5 second dial timeout. A hint beyond a
    cap is dropped, never queued.
 6. A warm socket is handed to a CONNECT only if it is younger than the
    lifetime and the origin has not closed it. A stale or closed socket is
    dropped and the CONNECT dials as it normally would.
-7. An empty hint list, a torn entry or a missing terminator is a protocol
-   error: CLOSE 0x81 on the handshake stream, not a silently shorter list.
+7. A torn entry or a missing terminator is a protocol error: CLOSE 0x81 once on
+   the handshake stream, not a silently shorter list. An empty list is a no-op: no
+   close, no dial.

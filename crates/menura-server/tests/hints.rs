@@ -258,3 +258,32 @@ async fn a_warm_pool_is_advertised_only_when_it_will_run() {
         "a relay that does not run a pool must keep 0x49 off the wire"
     );
 }
+
+#[tokio::test]
+async fn a_torn_hint_closes_once() {
+    let port = server_with(|config| {
+        config.password = None;
+        config.tokens = Arc::new(Tokens::parse(Some(&format!("t:{SECRET}:-:-"))).expect("tokens"));
+        config.hints = Some(Arc::new(Hints::new()));
+    })
+    .await;
+    let mut ws = connect(&format!("ws://127.0.0.1:{port}/wisp?token={SECRET}")).await;
+    handshake(&mut ws).await;
+    ws.send(Message::Binary(vec![
+        0x0e, 0, 0, 0, 0, 2, 0x50, 0x00, b'a', 0x00,
+    ]))
+    .await
+    .expect("torn hint");
+    let mut closes = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(80), ws.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) if bytes.first() == Some(&0x04) => {
+                closes += 1;
+                assert_eq!(bytes[5], CloseReason::ClientError.to_u8());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(closes, 1, "a torn hint closes once, not twice");
+}
