@@ -267,6 +267,12 @@ socket are all real; only the page and the service worker are absent.
   before the bucket runs, so the key becomes the last `X-Forwarded-For` hop.
   The last one, not the first, because the edge appends and a client that sends
   its own header only writes to the left of what the edge wrote.
+- No WebTransport binding. WebTransport is HTTP/3 over UDP and the current
+  ingress passes HTTP/1.1 and HTTP/2 only, so the session request never reaches
+  the container. The session entry is TCP shaped today: a TcpStream, a nodelay
+  call, a peer address and the head peek. docs/webtransport.md names the seam,
+  the raw frame mode that replaces a websocket inside a QUIC stream, and the
+  dependency cost.
 - Token budgets are per relay process and reset on restart. They are not a billing
   ledger, and the metrics listener is not published by the platform that runs the
   relay.
