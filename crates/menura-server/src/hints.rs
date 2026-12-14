@@ -30,6 +30,10 @@ const PER_KEY_MAX: usize = 2;
 /// Longest a hint may spend dialling, so one slow host cannot hold a slot.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One entry of refill per this much time, so a long lived session keeps its
+/// hints instead of spending the whole budget on the first five pages.
+const REFILL_EVERY: Duration = Duration::from_secs(5);
+
 struct Warm {
     socket: TcpStream,
     at: Instant,
@@ -59,6 +63,9 @@ impl Hints {
     /// Dials every entry that the egress policy allows and parks the socket.
     pub async fn warm(&self, entries: &[(String, u16)], egress: &Policy, stats: &Stats) {
         for (host, port) in entries {
+            if self.is_full(host, *port) {
+                continue;
+            }
             let Ok(allowed) = allowed_addresses(host, *port, egress, stats).await else {
                 continue;
             };
@@ -76,6 +83,22 @@ impl Hints {
                 break;
             }
         }
+    }
+
+    /// Whether this host and port already holds all the sockets it may park,
+    /// so another hint for it costs nothing and cannot crowd the pool.
+    fn is_full(&self, host: &str, port: u16) -> bool {
+        let key = (host.to_ascii_lowercase(), port);
+        let mut pool = self.pool.lock().expect("hints");
+        let Some(list) = pool.get_mut(&key) else {
+            return false;
+        };
+        list.retain(|warm| warm.at.elapsed() < TTL);
+        let full = list.len() >= PER_KEY_MAX;
+        if list.is_empty() {
+            pool.remove(&key);
+        }
+        full
     }
 
     /// Parks a socket. Returns whether it was kept, so a full pool stops the
@@ -119,6 +142,37 @@ impl Hints {
                 return Some(warm.socket);
             }
         }
+    }
+}
+
+/// Entries a session may still spend on hints. Refills slowly, so a session
+/// that lives for hours keeps working, while one page cannot dial without
+/// bound.
+pub struct Budget {
+    capacity: f64,
+    state: Mutex<(f64, Instant)>,
+}
+
+impl Budget {
+    #[must_use]
+    pub fn new(capacity: u32) -> Self {
+        Self {
+            capacity: f64::from(capacity),
+            state: Mutex::new((f64::from(capacity), Instant::now())),
+        }
+    }
+
+    /// Grants up to `want` entries and says how many were granted.
+    pub fn take(&self, want: usize) -> usize {
+        let mut state = self.state.lock().expect("budget");
+        let elapsed = state.1.elapsed().as_secs_f64();
+        if elapsed > 0.0 {
+            state.0 = (state.0 + elapsed / REFILL_EVERY.as_secs_f64()).min(self.capacity);
+            state.1 = Instant::now();
+        }
+        let granted = want.min(state.0.floor().max(0.0) as usize);
+        state.0 -= granted as f64;
+        granted
     }
 }
 
@@ -187,5 +241,38 @@ mod tests {
             "third socket was dialled"
         );
         assert_eq!(Stats::get(&stats.hints_warmed), PER_KEY_MAX as u64);
+    }
+
+    #[tokio::test]
+    async fn a_warm_host_is_not_dialled_past_its_cap() {
+        let _listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = _listener.local_addr().expect("addr").port();
+        let hints = Hints::new();
+        let policy = Policy::parse("127.0.0.1/32").expect("policy");
+        let stats = Stats::default();
+        let entry = ("127.0.0.1".to_owned(), port);
+        for _ in 0..4 {
+            hints
+                .warm(std::slice::from_ref(&entry), &policy, &stats)
+                .await;
+        }
+        assert_eq!(
+            Stats::get(&stats.hints_warmed),
+            PER_KEY_MAX as u64,
+            "a warm host was dialled past its cap"
+        );
+    }
+
+    #[test]
+    fn the_session_budget_refills_slowly() {
+        let budget = Budget::new(64);
+        assert_eq!(budget.take(16), 16);
+        assert_eq!(budget.take(64), 48);
+        assert_eq!(budget.take(1), 0, "the budget was exceeded");
+        {
+            let mut state = budget.state.lock().expect("budget");
+            state.1 = Instant::now() - REFILL_EVERY * 3;
+        }
+        assert_eq!(budget.take(8), 3, "fifteen seconds refill three entries");
     }
 }

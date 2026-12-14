@@ -110,8 +110,9 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
 - HINTS (0x49) lets a client name hosts it will need next, and the relay dials
   them so the next CONNECT starts on a warm socket. It requires a token, it runs
   the same egress policy as a CONNECT, and it never answers, so the pool cannot
-  be turned into a scanner. 16 entries per packet, 64 per session, 64 sockets in
-  the pool with 2 per host and port, 10 second lifetime. `MENURA_DISABLE_HINTS` turns it off.
+  be turned into a scanner. 16 entries per packet, a 64 entry session budget
+  that refills one entry every 5 seconds, 64 sockets in the pool with 2 per
+  host and port, 10 second lifetime. `MENURA_DISABLE_HINTS` turns it off.
 - UDP CONNECT is supported for the ports in `MENURA_UDP_PORTS`, behind the same
   egress policy as TCP (the check runs on the resolved addresses, so a name that
   points at loopback is blocked). A datagram stream gets its CONTINUE like any

@@ -622,7 +622,7 @@ pub async fn serve(
     .await?;
 
     let grant = grant_cell.lock().expect("grant").clone();
-    let hint_budget = Arc::new(std::sync::atomic::AtomicU32::new(HINT_SESSION_BUDGET));
+    let hint_budget = Arc::new(crate::hints::Budget::new(HINT_SESSION_BUDGET));
     let offered = offered.lock().expect("offered").clone();
     let tokens: Vec<&str> = offered.split(',').map(str::trim).collect();
     let menura = menura_enabled && tokens.contains(&"wisp+menura");
@@ -878,13 +878,11 @@ pub async fn serve(
                             .await;
                         continue;
                     }
-                    let take = entries.len().min(HINT_PACKET_MAX);
-                    let left = hint_budget.load(Ordering::Relaxed);
-                    if take == 0 || left < take as u32 {
+                    let take = hint_budget.take(entries.len().min(HINT_PACKET_MAX));
+                    if take == 0 {
                         Stats::add(&shared.stats().hint_refused, 1);
                         continue;
                     }
-                    hint_budget.fetch_sub(take as u32, Ordering::Relaxed);
                     let list: Vec<(String, u16)> = entries
                         .iter()
                         .take(take)
