@@ -111,7 +111,7 @@ check at all, for a trusted lab only), `MENURA_METRICS_ADDR` (optional
   them so the next CONNECT starts on a warm socket. It requires a token, it runs
   the same egress policy as a CONNECT, and it never answers, so the pool cannot
   be turned into a scanner. 16 entries per packet, 64 per session, 64 sockets in
-  the pool, 10 second lifetime. `MENURA_DISABLE_HINTS` turns it off.
+  the pool with 2 per host and port, 10 second lifetime. `MENURA_DISABLE_HINTS` turns it off.
 - UDP CONNECT is supported for the ports in `MENURA_UDP_PORTS`, behind the same
   egress policy as TCP (the check runs on the resolved addresses, so a name that
   points at loopback is blocked). A datagram stream gets its CONTINUE like any

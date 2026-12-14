@@ -392,8 +392,9 @@ Rules, all of them load bearing:
    is a per entry answer: a refused hint, a dropped hint and an allowed one look
    the same.
 5. Caps: 16 entries per packet, 64 entries per session, 64 sockets in the pool
-   across all hosts, 10 second lifetime, 5 second dial timeout. A hint beyond a
-   cap is dropped, never queued.
+   across all hosts, 2 sockets per host and port so one origin a client keeps
+   naming cannot own the pool, 10 second lifetime, 5 second dial timeout. A
+   hint beyond a cap is dropped, never queued.
 6. A warm socket is handed to a CONNECT only if it is younger than the
    lifetime and the origin has not closed it. A stale or closed socket is
    dropped and the CONNECT dials as it normally would.
