@@ -4,7 +4,7 @@ use menura_core::{
     client_extensions, decode, decode_batch, decode_ext_packet, encode_batch, key_auth_metadata,
     negotiate, parse_password_metadata, password_metadata, server_extensions, CloseReason,
     CodecError, ExtPacket, MenuraExt, MenuraExtensions, NegotiateError, Packet, Priority,
-    ResumeEntry, ServerInfo, StreamId, CLIENT_SUBPROTOCOLS,
+    ResumeEntry, ServerInfo, StreamId, CLIENT_SUBPROTOCOLS, EXT_HINTS,
 };
 
 fn hex_bytes(text: &str) -> Vec<u8> {
@@ -271,4 +271,24 @@ fn pool_routes_by_rtt_and_sticks_per_origin() {
         Some(1),
         "1 has the lowest ewma after the failed 2"
     );
+}
+
+#[test]
+fn hints_is_advertised_only_when_it_is_inserted() {
+    let plain = server_extensions(MenuraExtensions::all(), false, None, false, None);
+    let info = ServerInfo::parse(2, 1, &plain).expect("parse");
+    assert!(
+        !info.menura.has(MenuraExt::Hints),
+        "all() must not carry HINTS, it is opt in"
+    );
+
+    let mut set = MenuraExtensions::all();
+    set.insert(MenuraExt::Hints);
+    let blob = server_extensions(set, false, None, false, None);
+    let info = ServerInfo::parse(2, 1, &blob).expect("parse");
+    assert!(
+        info.menura.has(MenuraExt::Hints),
+        "an inserted HINTS has to reach the wire as 0x49"
+    );
+    assert_eq!(EXT_HINTS, 0x49);
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use menura_core::{encode_hints, CloseReason, Hint, Packet, StreamId, StreamType};
+use menura_core::{encode_hints, CloseReason, Hint, Packet, StreamId, StreamType, EXT_HINTS};
 use menura_server::hints::Hints;
 use menura_server::tokens::Tokens;
 use menura_server::Config;
@@ -200,5 +200,61 @@ async fn a_relay_without_a_token_refuses_hints() {
         CloseReason::AuthRequired.to_u8(),
         "auth required, got 0x{:02x}",
         frame[5]
+    );
+}
+
+fn extension_ids(frame: &[u8]) -> Vec<u8> {
+    let mut ids = Vec::new();
+    let mut at = 7;
+    while at + 5 <= frame.len() {
+        let id = frame[at];
+        let len = u32::from_le_bytes([frame[at + 1], frame[at + 2], frame[at + 3], frame[at + 4]])
+            as usize;
+        ids.push(id);
+        at += 5 + len;
+    }
+    ids
+}
+
+#[tokio::test]
+async fn a_warm_pool_is_advertised_only_when_it_will_run() {
+    let with_tokens = server_with(|config| {
+        config.password = None;
+        config.tokens = Arc::new(Tokens::parse(Some(&format!("t:{SECRET}:-:-"))).expect("tokens"));
+        config.hints = Some(Arc::new(Hints::new()));
+    })
+    .await;
+    let mut ws = connect(&format!("ws://127.0.0.1:{with_tokens}/wisp?token={SECRET}")).await;
+    let greeting = next_frame(&mut ws).await;
+    assert_eq!(greeting[0], 0x05, "greeting comes first");
+    assert!(
+        extension_ids(&greeting).contains(&EXT_HINTS),
+        "hints advertised when a token table exists, got {:02x?}",
+        extension_ids(&greeting)
+    );
+
+    let no_tokens = server_with(|config| {
+        config.password = None;
+        config.hints = Some(Arc::new(Hints::new()));
+    })
+    .await;
+    let mut ws = connect(&format!("ws://127.0.0.1:{no_tokens}/wisp")).await;
+    let greeting = next_frame(&mut ws).await;
+    assert!(
+        !extension_ids(&greeting).contains(&EXT_HINTS),
+        "no token table means no warm pool offered"
+    );
+
+    let disabled = server_with(|config| {
+        config.password = None;
+        config.tokens = Arc::new(Tokens::parse(Some(&format!("t:{SECRET}:-:-"))).expect("tokens"));
+        config.hints = None;
+    })
+    .await;
+    let mut ws = connect(&format!("ws://127.0.0.1:{disabled}/wisp?token={SECRET}")).await;
+    let greeting = next_frame(&mut ws).await;
+    assert!(
+        !extension_ids(&greeting).contains(&EXT_HINTS),
+        "a relay that does not run a pool must keep 0x49 off the wire"
     );
 }

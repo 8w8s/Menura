@@ -336,6 +336,15 @@ pub fn server_extensions(
             });
         }
     }
+    // HINTS is deliberately outside `ALL` so a relay that cannot run a warm
+    // pool never advertises it. That also means the loop above cannot reach
+    // it, so without this line the greeting silently loses 0x49.
+    if menura.has(MenuraExt::Hints) {
+        entries.push(Extension {
+            id: MenuraExt::Hints.id(),
+            metadata: &[],
+        });
+    }
     let mut out = Vec::new();
     encode_extensions(&entries, &mut out);
     out
