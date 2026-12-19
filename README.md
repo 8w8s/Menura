@@ -67,7 +67,10 @@ address, off unless set), `MENURA_TRUST_PROXY` (key the bucket on the last
 public keys so a key can be rotated without downtime; `MENURA_CLIENT_KEY` is read
 as a one element list), `MENURA_UDP_PORTS` (53,443; an empty value turns UDP off,
 and the greeting only advertises UDP when the list is not empty),
-`MENURA_UDP_IDLE_SECS` (60), `MENURA_RESUME_TTL_SECS` (30),
+`MENURA_UDP_IDLE_SECS` (60), `MENURA_TURN_LISTEN` (optional RFC 5766 TURN UDP
+relay `host:port` for WebRTC `iceTransportPolicy: "relay"`, sharing `egress`
+policy; optional `MENURA_TURN_RELAY_IP`, `MENURA_TURN_REALM`,
+`MENURA_TURN_USERNAME`, `MENURA_TURN_PASSWORD`), `MENURA_RESUME_TTL_SECS` (30),
 `MENURA_DISABLE_EXTENSIONS` (advertise stock only), `MENURA_DISABLE_HINTS`
 (turn the warm pool off; it needs a token table to be offered at all), `MENURA_EGRESS_ALLOW`
 (comma separated CIDRs added to the default), `MENURA_EGRESS_OPEN` (no egress

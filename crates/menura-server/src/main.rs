@@ -35,6 +35,9 @@ async fn main() -> std::io::Result<()> {
         let ports: Vec<String> = config.udp_ports.iter().map(u16::to_string).collect();
         println!("menura-server udp ports {}", ports.join(","));
     }
+    if let Some(turn_cfg) = &config.turn {
+        println!("menura-server turn udp relay on {}", turn_cfg.listen);
+    }
     let registry = Arc::new(Registry::default());
     let stats = Arc::new(Stats::new());
     let (stop, stopped) = watch::channel(false);

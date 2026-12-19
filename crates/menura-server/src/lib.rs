@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod session;
 pub mod stream;
 pub mod tokens;
+pub mod turn;
 pub mod udp;
 
 fn parse_key(text: &str) -> Option<[u8; 32]> {
@@ -114,6 +115,8 @@ pub struct Config {
     pub path: Option<String>,
     /// Concurrent sessions the relay will hold open.
     pub max_connections: u64,
+    /// Optional RFC 5766 TURN UDP relay for WebRTC (`MENURA_TURN_LISTEN`).
+    pub turn: Option<turn::TurnConfig>,
 }
 
 impl Config {
@@ -163,7 +166,7 @@ impl Config {
                     .unwrap_or(30),
             ),
             menura: get("MENURA_DISABLE_EXTENSIONS").is_none(),
-            egress,
+            egress: egress.clone(),
             metrics: get("MENURA_METRICS_ADDR"),
             handshake_timeout: Duration::from_secs(
                 get("MENURA_HANDSHAKE_TIMEOUT_SECS")
@@ -177,6 +180,27 @@ impl Config {
             max_connections: get("MENURA_MAX_CONNECTIONS")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(512),
+            turn: match get("MENURA_TURN_LISTEN") {
+                Some(listen) => {
+                    let relay_ip = match get("MENURA_TURN_RELAY_IP") {
+                        Some(raw) => Some(raw.parse::<std::net::IpAddr>().map_err(|e| {
+                            format!("MENURA_TURN_RELAY_IP invalid IP {raw:?}: {e}")
+                        })?),
+                        None => None,
+                    };
+                    Some(turn::TurnConfig {
+                        listen,
+                        relay_ip,
+                        realm: get("MENURA_TURN_REALM").unwrap_or_else(|| "menura".to_owned()),
+                        username: get("MENURA_TURN_USERNAME")
+                            .or_else(|| get("MENURA_USERNAME"))
+                            .unwrap_or_else(|| "menura".to_owned()),
+                        password: get("MENURA_TURN_PASSWORD").or_else(|| get("MENURA_PASSWORD")),
+                        egress: egress.clone(),
+                    })
+                }
+                None => None,
+            },
         })
     }
 
@@ -206,6 +230,7 @@ impl Config {
             max_frame_bytes: 8 * 1024 * 1024,
             path: None,
             max_connections: 512,
+            turn: None,
         }
     }
 }
@@ -235,6 +260,15 @@ pub async fn run_with(
         let metrics_listener = TcpListener::bind(addr).await?;
         let stats = stats.clone();
         tokio::spawn(metrics::serve(metrics_listener, stats));
+    }
+    if let Some(turn_cfg) = config.turn.clone() {
+        let turn_sock = Arc::new(tokio::net::UdpSocket::bind(&turn_cfg.listen).await?);
+        let turn_stop = stop.clone();
+        tokio::spawn(async move {
+            if let Err(error) = turn::serve(turn_sock, turn_cfg, turn_stop).await {
+                eprintln!("turn relay ended: {error}");
+            }
+        });
     }
     let (session_stop, _) = watch::channel(false);
     let session_stop = Arc::new(session_stop);
