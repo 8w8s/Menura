@@ -82,9 +82,12 @@ pub async fn serve(
     config: TurnConfig,
     mut stop: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let local_ip = config
-        .relay_ip
-        .unwrap_or_else(|| socket.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let local_ip = config.relay_ip.unwrap_or_else(|| {
+        socket
+            .local_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    });
     let nonce = format!("{:016x}", rand::random::<u64>());
     let key = config
         .password
@@ -206,16 +209,17 @@ async fn handle_stun(
             .iter()
             .find(|(t, _)| *t == ATTR_XOR_PEER_ADDRESS)
             .and_then(|(_, v)| decode_xor_addr(v, &tx_id));
-        let data = attrs
-            .iter()
-            .find(|(t, _)| *t == ATTR_DATA)
-            .map(|(_, v)| *v);
+        let data = attrs.iter().find(|(t, _)| *t == ATTR_DATA).map(|(_, v)| *v);
         if let (Some(peer), Some(data)) = (peer, data) {
             if let Some(alloc) = allocs.read().await.get(&client).cloned() {
                 let relay_socket = {
                     let guard = alloc.read().await;
                     let now = Instant::now();
-                    if guard.permissions.get(&peer.ip()).is_some_and(|&exp| exp > now) {
+                    if guard
+                        .permissions
+                        .get(&peer.ip())
+                        .is_some_and(|&exp| exp > now)
+                    {
                         Some(guard.relay_socket.clone())
                     } else {
                         None
@@ -256,12 +260,32 @@ async fn handle_stun(
                 .find(|(t, _)| *t == ATTR_REQUESTED_TRANSPORT)
                 .and_then(|(_, v)| v.first().copied());
             if transport != Some(TRANSPORT_UDP) {
-                send_error(server_socket, client, err_type, tx_id, 442, "Unsupported Transport", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    442,
+                    "Unsupported Transport",
+                    key,
+                )
+                .await;
                 return;
             }
             let lifetime = requested_lifetime(&attrs);
-            if allocs.read().await.len() >= MAX_ALLOCATIONS && !allocs.read().await.contains_key(&client) {
-                send_error(server_socket, client, err_type, tx_id, 486, "Allocation Quota Reached", key).await;
+            if allocs.read().await.len() >= MAX_ALLOCATIONS
+                && !allocs.read().await.contains_key(&client)
+            {
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    486,
+                    "Allocation Quota Reached",
+                    key,
+                )
+                .await;
                 return;
             }
             let bind_addr = match local_ip {
@@ -269,11 +293,29 @@ async fn handle_stun(
                 IpAddr::V6(_) => "[::]:0",
             };
             let Ok(relay_sock) = UdpSocket::bind(bind_addr).await else {
-                send_error(server_socket, client, err_type, tx_id, 500, "Server Error", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    500,
+                    "Server Error",
+                    key,
+                )
+                .await;
                 return;
             };
             let Ok(bound) = relay_sock.local_addr() else {
-                send_error(server_socket, client, err_type, tx_id, 500, "Server Error", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    500,
+                    "Server Error",
+                    key,
+                )
+                .await;
                 return;
             };
             let relay_addr = SocketAddr::new(local_ip, bound.port());
@@ -319,7 +361,16 @@ async fn handle_stun(
                 alloc.write().await.expires_at =
                     Instant::now() + Duration::from_secs(u64::from(lifetime));
             } else {
-                send_error(server_socket, client, err_type, tx_id, 437, "Allocation Mismatch", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    437,
+                    "Allocation Mismatch",
+                    key,
+                )
+                .await;
                 return;
             }
             let mut resp = StunBuilder::new(MSG_REFRESH_OK, tx_id);
@@ -328,7 +379,16 @@ async fn handle_stun(
         }
         MSG_CREATE_PERM_REQ => {
             let Some(alloc) = allocs.read().await.get(&client).cloned() else {
-                send_error(server_socket, client, err_type, tx_id, 437, "Allocation Mismatch", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    437,
+                    "Allocation Mismatch",
+                    key,
+                )
+                .await;
                 return;
             };
             let peers: Vec<SocketAddr> = attrs
@@ -337,12 +397,30 @@ async fn handle_stun(
                 .filter_map(|(_, v)| decode_xor_addr(v, &tx_id))
                 .collect();
             if peers.is_empty() {
-                send_error(server_socket, client, err_type, tx_id, 400, "Bad Request", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    400,
+                    "Bad Request",
+                    key,
+                )
+                .await;
                 return;
             }
             for peer in &peers {
                 if !config.egress.permits(peer.ip()) {
-                    send_error(server_socket, client, err_type, tx_id, 403, "Forbidden", key).await;
+                    send_error(
+                        server_socket,
+                        client,
+                        err_type,
+                        tx_id,
+                        403,
+                        "Forbidden",
+                        key,
+                    )
+                    .await;
                     return;
                 }
             }
@@ -357,7 +435,16 @@ async fn handle_stun(
         }
         MSG_CHANNEL_BIND_REQ => {
             let Some(alloc) = allocs.read().await.get(&client).cloned() else {
-                send_error(server_socket, client, err_type, tx_id, 437, "Allocation Mismatch", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    437,
+                    "Allocation Mismatch",
+                    key,
+                )
+                .await;
                 return;
             };
             let channel = attrs
@@ -370,22 +457,51 @@ async fn handle_stun(
                 .find(|(t, _)| *t == ATTR_XOR_PEER_ADDRESS)
                 .and_then(|(_, v)| decode_xor_addr(v, &tx_id));
             let (Some(channel), Some(peer)) = (channel, peer) else {
-                send_error(server_socket, client, err_type, tx_id, 400, "Bad Request", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    400,
+                    "Bad Request",
+                    key,
+                )
+                .await;
                 return;
             };
             if !(0x4000..=0x7FFF).contains(&channel) {
-                send_error(server_socket, client, err_type, tx_id, 400, "Bad Channel", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    400,
+                    "Bad Channel",
+                    key,
+                )
+                .await;
                 return;
             }
             if !config.egress.permits(peer.ip()) {
-                send_error(server_socket, client, err_type, tx_id, 403, "Forbidden", key).await;
+                send_error(
+                    server_socket,
+                    client,
+                    err_type,
+                    tx_id,
+                    403,
+                    "Forbidden",
+                    key,
+                )
+                .await;
                 return;
             }
             let now = Instant::now();
             let mut guard = alloc.write().await;
             guard.permissions.insert(peer.ip(), now + PERMISSION_TTL);
             guard.channels.insert(channel, (peer, now + CHANNEL_TTL));
-            guard.peer_to_channel.insert(peer, (channel, now + CHANNEL_TTL));
+            guard
+                .peer_to_channel
+                .insert(peer, (channel, now + CHANNEL_TTL));
             drop(guard);
             let resp = StunBuilder::new(MSG_CHANNEL_BIND_OK, tx_id);
             let _ = server_socket.send_to(&resp.finish(key), client).await;
@@ -743,28 +859,75 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 
 fn md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
-        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
-        0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
-        0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
-        0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
-        0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
-        0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
-        0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
-        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
-        0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
-        0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
-        0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
-        0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
-        0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
-        0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
-        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
-        0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
     ];
     let mut a0: u32 = 0x6745_2301;
     let mut b0: u32 = 0xefcd_ab89;
@@ -868,7 +1031,10 @@ mod tests {
         let tx1 = [1u8; 12];
         let mut req1 = StunBuilder::new(MSG_ALLOCATE_REQ, tx1);
         req1.push_bytes(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
-        client.send_to(&req1.finish(None), server_addr).await.unwrap();
+        client
+            .send_to(&req1.finish(None), server_addr)
+            .await
+            .unwrap();
         let mut buf = [0u8; 1500];
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), MSG_ALLOCATE_ERR);
@@ -880,7 +1046,10 @@ mod tests {
         req2.push_bytes(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
         req2.push_bytes(ATTR_USERNAME, b"u");
         req2.push_bytes(ATTR_REALM, b"menura");
-        client.send_to(&req2.finish(Some(&key)), server_addr).await.unwrap();
+        client
+            .send_to(&req2.finish(Some(&key)), server_addr)
+            .await
+            .unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), MSG_ALLOCATE_OK);
         let attrs = parse_attrs(&buf[20..n]);
@@ -901,7 +1070,10 @@ mod tests {
             &tx3,
         );
         req3.push_bytes(ATTR_USERNAME, b"u");
-        client.send_to(&req3.finish(Some(&key)), server_addr).await.unwrap();
+        client
+            .send_to(&req3.finish(Some(&key)), server_addr)
+            .await
+            .unwrap();
         let (_, _) = client.recv_from(&mut buf).await.unwrap();
         assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), MSG_CHANNEL_BIND_ERR);
 
@@ -911,7 +1083,10 @@ mod tests {
         req4.push_bytes(ATTR_CHANNEL_NUMBER, &[0x40, 0x00, 0, 0]);
         req4.push_xor_addr(ATTR_XOR_PEER_ADDRESS, peer_addr, &tx4);
         req4.push_bytes(ATTR_USERNAME, b"u");
-        client.send_to(&req4.finish(Some(&key)), server_addr).await.unwrap();
+        client
+            .send_to(&req4.finish(Some(&key)), server_addr)
+            .await
+            .unwrap();
         let (_, _) = client.recv_from(&mut buf).await.unwrap();
         assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), MSG_CHANNEL_BIND_OK);
 
