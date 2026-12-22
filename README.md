@@ -1,5 +1,13 @@
 # Menura
 
+```
+    __  ___                           
+   /  |/  /__  ____  __  ___________ _
+  / /|_/ / _ \/ __ \/ / / / ___/ __ `/
+ / /  / /  __/ / / / /_/ / /  / /_/ / 
+/_/  /_/\___/_/ /_/\__,_/_/   \__,_/                                        
+```
+
 Menura is a Rust WISP 2.1 proxy transport. It ships a codec, a wasm client, a tokio relay and benchmarks. Stock WISP stays on the wire, and Menura extensions appear only when both peers negotiate them.
 
 Workspace version: `0.1.2-alpha`.
