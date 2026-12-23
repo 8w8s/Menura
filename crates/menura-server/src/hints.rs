@@ -62,12 +62,12 @@ impl Hints {
 
     /// Dials every entry that the egress policy allows and parks the socket.
     pub async fn warm(&self, entries: &[(String, u16)], egress: &Policy, stats: &Stats) {
-        for (host, port) in entries {
+        let tasks = entries.iter().map(|(host, port)| async move {
             if self.is_full(host, *port) {
-                continue;
+                return;
             }
             let Ok(allowed) = allowed_addresses(host, *port, egress, stats).await else {
-                continue;
+                return;
             };
             for address in allowed.into_iter().take(2) {
                 let Ok(Ok(socket)) =
@@ -82,7 +82,8 @@ impl Hints {
                 Stats::add(&stats.hints_warmed, 1);
                 break;
             }
-        }
+        });
+        futures_util::future::join_all(tasks).await;
     }
 
     /// Whether this host and port already holds all the sockets it may park,

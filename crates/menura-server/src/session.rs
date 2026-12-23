@@ -152,13 +152,17 @@ impl SessionShared {
         &self.stats
     }
 
-    /// Lane a stream's packets go on, from its current priority class.
-    async fn lane_of(&self, id: StreamId) -> usize {
+    /// Clones the lane sender for `id` in a single state-lock acquisition.
+    async fn sender_for(&self, id: StreamId) -> Option<Lane> {
         let state = self.state.lock().await;
-        state
+        let lane = state
             .streams
             .get(&id.0)
-            .map_or(LANES - 1, |handle| handle.priority.to_u8() as usize)
+            .map_or(LANES - 1, |handle| handle.priority.to_u8() as usize);
+        state
+            .lanes
+            .as_ref()
+            .map(|lanes| lanes[lane.min(LANES - 1)].clone())
     }
 
     /// Sends one packet on a lane.
@@ -180,30 +184,40 @@ impl SessionShared {
     }
 
     pub async fn on_stream_open(&self, id: StreamId, window: u32, flow: bool) {
-        {
+        let (sender, buffer_packets) = {
             let state = self.state.lock().await;
-            if let Some(handle) = state.streams.get(&id.0) {
-                handle.early.mark_opened();
-            }
-        }
-        let lane = self.lane_of(id).await;
-        let buffer_packets = self.state.lock().await.buffer_packets;
+            let lane = match state.streams.get(&id.0) {
+                Some(handle) => {
+                    handle.early.mark_opened();
+                    handle.priority.to_u8() as usize
+                }
+                None => LANES - 1,
+            };
+            let sender = state
+                .lanes
+                .as_ref()
+                .map(|lanes| lanes[lane.min(LANES - 1)].clone());
+            (sender, state.buffer_packets)
+        };
+        let Some(sender) = sender else {
+            return;
+        };
         let opened = Packet::Continue {
             stream: id,
             buffer_remaining: buffer_packets,
         }
         .encode();
-        self.send_lane(lane, opened).await;
+        let _ = sender.send(opened).await;
         if flow {
-            self.send_lane(
-                lane,
-                ExtPacket::WindowUpdate {
-                    stream: id,
-                    credit: window,
-                }
-                .encode(),
-            )
-            .await;
+            let _ = sender
+                .send(
+                    ExtPacket::WindowUpdate {
+                        stream: id,
+                        credit: window,
+                    }
+                    .encode(),
+                )
+                .await;
         }
     }
 
@@ -261,13 +275,14 @@ impl SessionShared {
             .await;
             return;
         }
-        let lane = self.lane_of(id).await;
-        let packet = Packet::Data {
-            stream: id,
-            payload: &chunk,
+        if let Some(sender) = self.sender_for(id).await {
+            let packet = Packet::Data {
+                stream: id,
+                payload: &chunk,
+            }
+            .encode();
+            let _ = sender.send(packet).await;
         }
-        .encode();
-        self.send_lane(lane, packet).await;
     }
 
     pub(crate) async fn enqueue_system(&self, bytes: Vec<u8>) {
@@ -485,10 +500,10 @@ pub(crate) async fn answer_plain_probe(socket: &mut TcpStream) -> std::io::Resul
     let mut buf = [0u8; HEAD_MAX];
     let mut filled = 0;
     for _ in 0..50 {
-        match socket.peek(&mut buf[filled..]).await {
+        match socket.peek(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
-                filled += n;
+                filled = n;
                 if head_complete(&buf[..filled]) || filled == HEAD_MAX {
                     break;
                 }
@@ -917,8 +932,11 @@ pub async fn serve(
                                 .await;
                             continue;
                         }
-                        let limit = shared.state.lock().await.max_streams;
-                        if shared.state.lock().await.streams.len() >= limit || shared.over_budget()
+                        let over_limit = {
+                            let state = shared.state.lock().await;
+                            state.streams.len() >= state.max_streams
+                        };
+                        if over_limit || shared.over_budget()
                         {
                             shared
                                 .enqueue_system(
@@ -934,7 +952,7 @@ pub async fn serve(
                         Stats::add(&shared.stats().streams_total, 1);
                         Stats::add(&shared.stats().udp_streams, 1);
                         let (command, receiver) = mpsc::channel(64);
-                        let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));
+                        let offsets = Arc::new(Offsets::default());
                         let early = Arc::new(stream::Early::default());
                         // Datagrams carry no credit, so the stream is open from
                         // the start and the early rule does not apply.
@@ -1000,11 +1018,15 @@ pub async fn serve(
                     let Some(shared) = session.clone() else {
                         continue;
                     };
-                    let (flow, window, limit) = {
+                    let (flow, window, over_limit) = {
                         let state = shared.state.lock().await;
-                        (state.flow, state.window_bytes, state.max_streams)
+                        (
+                            state.flow,
+                            state.window_bytes,
+                            state.streams.len() >= state.max_streams,
+                        )
                     };
-                    if shared.state.lock().await.streams.len() >= limit {
+                    if over_limit || shared.over_budget() {
                         shared
                             .enqueue_system(
                                 Packet::Close {
@@ -1027,7 +1049,7 @@ pub async fn serve(
                         hints: config.hints.clone(),
                     };
                     let (command, receiver) = mpsc::channel(64);
-                    let offsets = Arc::new(Mutex::new(Offsets { recv: 0, send: 0 }));
+                    let offsets = Arc::new(Offsets::default());
                     let early = Arc::new(stream::Early::default());
                     let epoch = {
                         let mut state = shared.state.lock().await;

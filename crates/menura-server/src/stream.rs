@@ -8,7 +8,8 @@ use std::time::Duration;
 use menura_core::{CloseReason, Policy, Priority, StreamId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::hints::Hints;
@@ -84,16 +85,17 @@ pub enum StreamCmd {
     Close,
 }
 
+#[derive(Default)]
 pub struct Offsets {
-    pub recv: u64,
-    pub send: u64,
+    pub recv: AtomicU64,
+    pub send: AtomicU64,
 }
 
 pub struct StreamHandle {
     pub cmd: mpsc::Sender<StreamCmd>,
     pub early: Arc<Early>,
     pub priority: Priority,
-    pub offsets: Arc<Mutex<Offsets>>,
+    pub offsets: Arc<Offsets>,
     /// Bumped on every CONNECT for this stream id. A task only reports a close
     /// if it still owns the id, so a reused id is not killed by the previous
     /// stream's shutdown.
@@ -132,7 +134,8 @@ fn replay_window(offset: u64, sent: u64, buffered: usize) -> Option<(usize, usiz
 /// in a ring so appending a chunk is two slice copies instead of one push per
 /// byte. A per-byte deque was the single largest cost in the relay's read path.
 struct Replay {
-    buffer: Box<[u8]>,
+    buffer: Vec<u8>,
+    cap: usize,
     head: usize,
     len: usize,
 }
@@ -140,7 +143,8 @@ struct Replay {
 impl Replay {
     fn new(capacity: usize) -> Self {
         Self {
-            buffer: vec![0u8; capacity.max(1)].into_boxed_slice(),
+            buffer: Vec::new(),
+            cap: capacity.max(1),
             head: 0,
             len: 0,
         }
@@ -151,9 +155,17 @@ impl Replay {
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        let capacity = self.buffer.len();
+        let capacity = self.cap;
         if bytes.is_empty() || capacity == 0 {
             return;
+        }
+        if self.buffer.len() < capacity {
+            if self.len + bytes.len() <= capacity {
+                self.buffer.extend_from_slice(bytes);
+                self.len = self.buffer.len();
+                return;
+            }
+            self.buffer.resize(capacity, 0);
         }
         let take = bytes.len().min(capacity);
         let source = &bytes[bytes.len() - take..];
@@ -173,9 +185,15 @@ impl Replay {
 
     /// Everything buffered from `skip` bytes ago to the end, in order.
     fn copy_from_offset(&self, skip: usize) -> Vec<u8> {
-        let capacity = self.buffer.len();
         let skip = skip.min(self.len);
         let length = self.len - skip;
+        if length == 0 {
+            return Vec::new();
+        }
+        if self.buffer.len() < self.cap {
+            return self.buffer[skip..self.len].to_vec();
+        }
+        let capacity = self.cap;
         let start = (self.head + skip) % capacity;
         let first = (capacity - start).min(length);
         let mut out = Vec::with_capacity(length);
@@ -194,7 +212,7 @@ pub fn spawn(
     session: Arc<SessionShared>,
     spec: StreamSpec,
     rx: mpsc::Receiver<StreamCmd>,
-    offsets: Arc<Mutex<Offsets>>,
+    offsets: Arc<Offsets>,
     epoch: u64,
 ) {
     tokio::spawn(async move {
@@ -256,10 +274,30 @@ async fn connect_upstream(spec: &StreamSpec, stats: &Stats) -> Result<TcpStream,
             return Ok(socket);
         }
     }
-    let allowed = allowed_addresses(&spec.host, spec.port, &spec.egress, stats).await?;
+    let allowed: Vec<SocketAddr> = allowed_addresses(&spec.host, spec.port, &spec.egress, stats)
+        .await?
+        .into_iter()
+        .take(CONNECT_ATTEMPTS)
+        .collect();
+    if allowed.len() == 1 {
+        return match timeout(Duration::from_secs(15), TcpStream::connect(allowed[0])).await {
+            Ok(Ok(socket)) => Ok(socket),
+            Ok(Err(error)) => Err(connect_reason(&error)),
+            Err(_) => Err(CloseReason::ConnectTimeout),
+        };
+    }
+    let mut racing = FuturesUnordered::new();
+    for (idx, address) in allowed.into_iter().enumerate() {
+        racing.push(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * idx as u64)).await;
+            }
+            timeout(Duration::from_secs(15), TcpStream::connect(address)).await
+        });
+    }
     let mut reason = CloseReason::Unreachable;
-    for address in allowed.into_iter().take(CONNECT_ATTEMPTS) {
-        match timeout(Duration::from_secs(15), TcpStream::connect(address)).await {
+    while let Some(outcome) = racing.next().await {
+        match outcome {
             Ok(Ok(socket)) => return Ok(socket),
             Ok(Err(error)) => reason = connect_reason(&error),
             Err(_) => reason = CloseReason::ConnectTimeout,
@@ -272,7 +310,7 @@ async fn run(
     session: Arc<SessionShared>,
     spec: StreamSpec,
     mut cmd_rx: mpsc::Receiver<StreamCmd>,
-    offsets: Arc<Mutex<Offsets>>,
+    offsets: Arc<Offsets>,
     epoch: u64,
 ) -> std::io::Result<()> {
     let stats = session.stats().clone();
@@ -308,11 +346,8 @@ async fn run(
                         closed = true;
                     } else {
                         Stats::add(&stats.bytes_up, data.len() as u64);
-                        let applied = {
-                            let mut offsets = offsets.lock().await;
-                            offsets.send += data.len() as u64;
-                            offsets.send
-                        };
+                        let applied = offsets.send.fetch_add(data.len() as u64, Ordering::Relaxed)
+                            + data.len() as u64;
                         if applied - last_ack >= ACK_EVERY {
                             last_ack = applied;
                             session.ack(spec.id, applied).await;
@@ -325,7 +360,7 @@ async fn run(
                     }
                 }
                 Some(StreamCmd::Ack) => {
-                    let applied = offsets.lock().await.send;
+                    let applied = offsets.send.load(Ordering::Relaxed);
                     session.ack(spec.id, applied).await;
                 }
                 Some(StreamCmd::HalfClose) => {
@@ -336,7 +371,7 @@ async fn run(
                         // The origin has every request byte now: ack the exact
                         // count before the response arrives, so the client can
                         // tell "delivered" from "the socket died mid body".
-                        let applied = offsets.lock().await.send;
+                        let applied = offsets.send.load(Ordering::Relaxed);
                         session.ack(spec.id, applied).await;
                     }
                 }
@@ -345,7 +380,7 @@ async fn run(
                     closed = true;
                 }
                 Some(StreamCmd::Replay(offset)) => {
-                    let sent = offsets.lock().await.recv;
+                    let sent = offsets.recv.load(Ordering::Relaxed);
                     match replay_window(offset, sent, replay.len()) {
                         Some((skip, len)) => {
                             if len > 0 {
@@ -364,11 +399,11 @@ async fn run(
                     closed = true;
                 }
             },
-            read = reader.read(&mut buffer), if credit > 0 => match read {
+            read = reader.read(&mut buffer[..(credit as usize).min(READ_CHUNK)]), if credit > 0 => match read {
                 Ok(0) => closed = true,
                 Ok(read) => {
                     let chunk = buffer[..read].to_vec();
-                    offsets.lock().await.recv += read as u64;
+                    offsets.recv.fetch_add(read as u64, Ordering::Relaxed);
                     credit = credit.saturating_sub(read as u32);
                     replay.push(&chunk);
                     Stats::add(&stats.bytes_down, read as u64);
